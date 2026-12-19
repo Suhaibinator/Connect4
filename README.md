@@ -38,7 +38,7 @@ uv run play.py --ai          # you play yellow and move first
 uv run play.py --ai-first    # the AI plays yellow and moves first
 ```
 
-`--population PATH` loads a different saved population. If the network's top choice is a full column, it plays its best column that has room.
+`--population PATH` loads a different saved population. The AI always plays its best column that has room. Populations saved before the board encoding changed (see below) will play poorly; retrain to get a matching one.
 
 ## Train
 
@@ -46,15 +46,22 @@ uv run play.py --ai-first    # the AI plays yellow and moves first
 uv run main.py
 ```
 
-This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). A full run takes a few minutes. The settings are constants at the top of `main.py`.
+This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel, one worker process per CPU core (set `WORKERS` to change that). A full run takes about 1.5 minutes on a 16-core Mac. The settings are constants at the top of `main.py`.
 
-- **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs). The network reads the board and picks a column. During training the network runs in numpy, which is much faster than PyTorch for a network this small. `genotype_to_phenotype()` turns a genome back into a PyTorch network.
-- **Fitness:** each individual plays 50 games as the first player against random members of its own generation. It scores +100 for a win, −10 for a loss, −70 for choosing a full column, and +2 for every move played. Every individual is re-scored each generation, because its score depends on the opponents it meets.
-- **Evolution:** tournament selection (size 3), two-point crossover (50%) and Gaussian mutation (20%).
+- **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs). During training the network runs in numpy, which is much faster than PyTorch for a network this small. `genotype_to_phenotype()` turns a genome back into a PyTorch network.
+- **Input:** the board as seen by the player to move: +1 for its own chips, −1 for the opponent's, 0 for empty. So the same network can play either side.
+- **Move:** the network scores each column and plays the highest-scoring column that has room.
+- **Fitness:** the average points per game: 1 for a win, 0.5 for a draw, and for a loss up to 0.25, in proportion to how long the game lasted. Each network plays every opponent once from each side:
+  - 10 networks from its own generation;
+  - 5 of the 50 most recent generations' best networks (champions), so old tricks can't come back unnoticed;
+  - the **random** and **blocker** players described below (5 and 10 pairs of games), which don't share the population's habits.
+
+  Every network is re-scored each generation, because its opponents change.
+- **Evolution:** the 5 best networks are copied into the next generation unchanged (elitism). The rest are picked by tournament selection (size 3), then two-point crossover (50%) and Gaussian mutation (20%) are applied.
 
 ### Is it improving?
 
-Fitness only compares networks with their own generation, so a flat fitness curve can mean the whole population is improving together, or that nothing is. To measure real progress, the best network also plays 200 games on each side against two fixed opponents at the start and every 25 generations:
+Fitness partly depends on opponents from the population, which change every generation, so it isn't a steady measure. To measure real progress, the best network also plays 200 games on each side against only the two fixed opponents, at the start and every 25 generations:
 
 - **random:** picks a random column with room.
 - **blocker:** takes a winning move if it has one, otherwise blocks its opponent's winning move, otherwise plays randomly.
@@ -69,7 +76,7 @@ A move into a full column counts as a loss.
 
 | File | Contents |
 | --- | --- |
-| `game.py` | The rules: board state, moves, wins and draws. No UI, so the training workers can import it cheaply. |
+| `game.py` | The rules: board state, moves, wins and draws. No UI. |
 | `play.py` | The pygame window. |
 | `neural_net.py` | The network the training evolves (PyTorch definition). |
 | `main.py` | The genetic algorithm. |

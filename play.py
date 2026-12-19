@@ -105,16 +105,10 @@ AI = Callable[[Game], int]  # picks a column for the player to move
 
 
 def load_ai(population_path: str) -> AI:
-    """The best network from a training run, as a player that only picks columns with room."""
+    """The best network from a training run (it only picks columns with room)."""
     import main as training  # imports PyTorch and DEAP, so only when an AI is wanted
 
-    params = training.load_best(population_path)
-
-    def choose(game: Game) -> int:
-        scores = training.column_scores(params, game.vectorize_board())
-        return max(game.valid_moves(), key=lambda column: scores[column])
-
-    return choose
+    return training.network_player(training.load_best(population_path))
 
 
 @dataclass

@@ -1,9 +1,12 @@
 """Evolve neural networks that play Connect 4, using a genetic algorithm (DEAP)."""
 
 import copy
+import multiprocessing
+import os
 import pickle
 import random
 from collections.abc import Callable, Iterable
+from multiprocessing.pool import Pool
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -11,26 +14,37 @@ from deap import base, creator, tools
 from torch import from_numpy
 from torch.nn import Module
 
-from game import PLAYER1, PLAYER2, Game, MoveResult
+from game import COLUMNS, PLAYER1, PLAYER2, ROWS, Game, MoveResult
 from neural_net import YourNetwork
 
+# Evolution
 POPULATION_SIZE = 100
 GENERATIONS = 1000
-GAMES_PER_EVALUATION = 50
+ELITE_COUNT = 5  # best networks copied into the next generation unchanged
 CROSSOVER_PROBABILITY = 0.5
 MUTATION_PROBABILITY = 0.2
 MUTATION_SIGMA = 0.2  # standard deviation of the Gaussian noise added to a gene
 MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
 TOURNAMENT_SIZE = 3
+
+# Fitness: each network plays every opponent below once from each side.
+PEER_OPPONENTS = 10  # networks from the same generation
+CHAMPION_OPPONENTS = 5  # past generations' best networks
+CHAMPIONS_KEPT = 50  # how many recent champions to draw from
+RANDOM_OPPONENT_PAIRS = 5  # pairs of games against random_player
+BLOCKER_OPPONENT_PAIRS = 10  # pairs of games against blocking_player
+
+# Points per game; fitness is the average.
+WIN_POINTS = 1.0
+DRAW_POINTS = 0.5
+LOSS_SURVIVAL_POINTS = 0.25  # a loss earns up to this, in proportion to how long the game lasted
+
+# Speed
+WORKERS = os.cpu_count() or 1  # processes that score networks in parallel; 1 = no extra processes
+
+# Benchmark
 BENCHMARK_EVERY = 25  # generations
 BENCHMARK_GAMES = 200  # per opponent, per side
-
-GAME_OVER = {
-    MoveResult.PLAYER1_WON,
-    MoveResult.PLAYER2_WON,
-    MoveResult.DRAW,
-    MoveResult.INVALID_MOVE,
-}
 
 net_sample = YourNetwork()
 
@@ -38,6 +52,7 @@ net_sample = YourNetwork()
 PARAM_SHAPES = [tuple(p.shape) for p in net_sample.parameters()]
 
 Params = list[np.ndarray]
+Player = Callable[[Game], int]  # picks a column for the player to move
 
 
 if TYPE_CHECKING:
@@ -61,7 +76,18 @@ def random_individual() -> Individual:
     return Individual(random.uniform(-1, 1) for _ in range(net_sample.num_params()))
 
 
-def decode(vector: list[float]) -> Params:
+def fitness_of(individual: Individual) -> float:
+    return individual.fitness.values[0]
+
+
+def best_of(population: list[Individual]) -> Individual:
+    return max(population, key=fitness_of)
+
+
+# ---- The network -------------------------------------------------------------
+
+
+def decode(vector: list[float] | np.ndarray) -> Params:
     """Split a genome into the network's weight matrices and bias vectors."""
     flat = np.asarray(vector, dtype=np.float32)
     params, start = [], 0
@@ -73,11 +99,26 @@ def decode(vector: list[float]) -> Params:
 
 
 def genotype_to_phenotype(vector: list[float]) -> Module:
-    """Build a PyTorch network from a genome, e.g. to use a trained individual elsewhere."""
+    """Build a PyTorch network from a genome, e.g. to use a trained individual elsewhere.
+
+    Feed it encode(game). It picks the top column even if that column is full.
+    """
     net = copy.deepcopy(net_sample)
     for param, values in zip(net.parameters(), decode(vector)):
         param.data = from_numpy(values.copy())
     return net
+
+
+# How each cell (EMPTY, PLAYER1, PLAYER2) looks to the player about to move.
+_VIEWS = {
+    PLAYER1: np.array([0, 1, -1], dtype=np.float32),
+    PLAYER2: np.array([0, -1, 1], dtype=np.float32),
+}
+
+
+def encode(game: Game) -> np.ndarray:
+    """The network's input: the board seen by the player to move (+1 mine, -1 theirs, 0 empty)."""
+    return _VIEWS[game.current_player][game.board.ravel()]
 
 
 def column_scores(params: Params, board: np.ndarray) -> np.ndarray:
@@ -92,60 +133,31 @@ def column_scores(params: Params, board: np.ndarray) -> np.ndarray:
 
 
 def choose_column(params: Params, board: np.ndarray) -> int:
-    """The move YourNetwork.forward would pick: the highest-scoring column."""
+    """The column YourNetwork.forward would pick: the highest-scoring one, full or not."""
     return int(np.argmax(column_scores(params, board)))
+
+
+def network_move(params: Params, game: Game) -> int:
+    """The network's move: its highest-scoring column that has room."""
+    scores = column_scores(params, encode(game))
+    for column in range(COLUMNS):
+        if game.column_heights[column] == ROWS:
+            scores[column] = -np.inf
+    return int(np.argmax(scores))
+
+
+def network_player(params: Params) -> Player:
+    return lambda game: network_move(params, game)
 
 
 def load_best(path: str = "population.pkl") -> Params:
     """The highest-fitness network from a population saved by a training run."""
     with open(path, "rb") as f:
         population: list[Individual] = pickle.load(f)
-    return decode(max(population, key=lambda individual: individual.fitness.values[0]))
+    return decode(best_of(population))
 
 
-def play_game(player1: Params, player2: Params) -> tuple[MoveResult, int]:
-    """Play one game; a move into a full column ends it. Returns the result and moves played."""
-    game = Game()
-    players = {1: player1, 2: player2}
-    result = MoveResult.MOVE_MADE
-    while result not in GAME_OVER:
-        params = players[game.current_player]
-        result = game.play(choose_column(params, game.vectorize_board()))
-    return result, game.num_moves
-
-
-def evaluate(individual: Params, opponents: list[Params]) -> tuple[int]:
-    """Fitness: play GAMES_PER_EVALUATION games as player 1 against random opponents."""
-    score = 0
-    for _ in range(GAMES_PER_EVALUATION):
-        result, num_moves = play_game(individual, random.choice(opponents))
-        score += num_moves * 2
-        if result == MoveResult.PLAYER1_WON:
-            score += 100
-        elif result == MoveResult.PLAYER2_WON:
-            score -= 10
-        elif result == MoveResult.INVALID_MOVE:
-            score -= 70
-    return (score,)
-
-
-def evaluate_population(population: list[Individual]) -> None:
-    """Score every individual against opponents drawn from this same population."""
-    decoded = [decode(individual) for individual in population]
-    for individual, params in zip(population, decoded):
-        individual.fitness.values = evaluate(params, decoded)
-
-
-# ---- Benchmark: the best network against fixed opponents ---------------------
-# Fitness only compares networks with their own generation, so it can't show
-# whether the population as a whole is getting better. These opponents never
-# change, so the best network's win rate against them can.
-
-Player = Callable[[Game], int]  # picks a column for the player to move
-
-
-def network_player(params: Params) -> Player:
-    return lambda game: choose_column(params, game.vectorize_board())
+# ---- Fixed opponents -----------------------------------------------------------
 
 
 def random_player(game: Game) -> int:
@@ -164,8 +176,11 @@ def blocking_player(game: Game) -> int:
     return random.choice(moves)
 
 
-def play_match(first: Player, second: Player) -> int:
-    """Play one game and return the winner (PLAYER1 or PLAYER2), or 0 for a draw.
+# ---- Games and fitness -----------------------------------------------------------
+
+
+def play_match(first: Player, second: Player) -> tuple[int, int]:
+    """Play one game. Returns the winner (PLAYER1, PLAYER2, or 0 for a draw) and the moves played.
 
     A move into a full column loses the game.
     """
@@ -175,28 +190,95 @@ def play_match(first: Player, second: Player) -> int:
         mover = game.current_player
         result = game.play(players[mover](game))
         if result == MoveResult.INVALID_MOVE:
-            return PLAYER2 if mover == PLAYER1 else PLAYER1
+            return (PLAYER2 if mover == PLAYER1 else PLAYER1), game.num_moves
         if result == MoveResult.PLAYER1_WON:
-            return PLAYER1
+            return PLAYER1, game.num_moves
         if result == MoveResult.PLAYER2_WON:
-            return PLAYER2
+            return PLAYER2, game.num_moves
         if result == MoveResult.DRAW:
-            return 0
+            return 0, game.num_moves
+
+
+def game_points(winner: int, me: int, num_moves: int) -> float:
+    if winner == me:
+        return WIN_POINTS
+    if winner == 0:
+        return DRAW_POINTS
+    return LOSS_SURVIVAL_POINTS * num_moves / (ROWS * COLUMNS)
+
+
+def evaluate(network: Player, network_opponents: list[Player]) -> float:
+    """Average points per game, playing each opponent once as each player.
+
+    The fixed opponents are added to `network_opponents`, so fitness also rewards
+    play that works against opponents who don't share the population's habits.
+    """
+    opponents = (
+        network_opponents
+        + [random_player] * RANDOM_OPPONENT_PAIRS
+        + [blocking_player] * BLOCKER_OPPONENT_PAIRS
+    )
+    points = 0.0
+    for opponent in opponents:
+        winner, moves = play_match(network, opponent)
+        points += game_points(winner, PLAYER1, moves)
+        winner, moves = play_match(opponent, network)
+        points += game_points(winner, PLAYER2, moves)
+    return points / (2 * len(opponents))
+
+
+def score_networks(genomes: np.ndarray, champion_genomes: np.ndarray, indices: range) -> list[float]:
+    """Fitness of the networks at `indices`, each against its own generation, past champions
+    and the fixed opponents. Runs in a worker process, so it takes plain arrays.
+    """
+    networks = [network_player(decode(genome)) for genome in genomes]
+    champions = [network_player(decode(genome)) for genome in champion_genomes]
+    scores = []
+    for i in indices:
+        peers = random.sample(networks[:i] + networks[i + 1 :], PEER_OPPONENTS)
+        past = random.sample(champions, min(CHAMPION_OPPONENTS, len(champions)))
+        scores.append(evaluate(networks[i], peers + past))
+    return scores
+
+
+def evaluate_population(
+    population: list[Individual], champions: list[np.ndarray], pool: Pool | None = None
+) -> None:
+    """Set every individual's fitness, splitting the work across `pool` if given."""
+    genomes = np.array(population, dtype=np.float32)
+    champion_genomes = np.array(champions, dtype=np.float32).reshape(-1, genomes.shape[1])
+    if pool is None:
+        scores = score_networks(genomes, champion_genomes, range(len(population)))
+    else:
+        # Interleaved slices (0, 16, 32, ... / 1, 17, 33, ...) give every worker a similar load.
+        slices = [range(start, len(population), WORKERS) for start in range(WORKERS)]
+        parts = pool.starmap(score_networks, [(genomes, champion_genomes, s) for s in slices])
+        scores = [0.0] * len(population)
+        for indices, part in zip(slices, parts):
+            for i, score in zip(indices, part):
+                scores[i] = score
+    for individual, score in zip(population, scores):
+        individual.fitness.values = (score,)
+
+
+# ---- Benchmark: the best network against fixed opponents only ---------------------
+# Fitness mixes in opponents from the population, which change every generation.
+# These opponents never change, so the best network's win rate against them shows
+# whether training is actually producing a better player.
 
 
 def win_rate(network: Player, opponent: Player, network_first: bool) -> float:
     wins = 0
     for _ in range(BENCHMARK_GAMES):
         if network_first:
-            wins += play_match(network, opponent) == PLAYER1
+            wins += play_match(network, opponent)[0] == PLAYER1
         else:
-            wins += play_match(opponent, network) == PLAYER2
+            wins += play_match(opponent, network)[0] == PLAYER2
     return wins / BENCHMARK_GAMES
 
 
 def print_benchmark(population: list[Individual]) -> None:
-    best = max(population, key=lambda individual: individual.fitness.values[0])
-    network = network_player(decode(best))
+    network = network_player(decode(best_of(population)))
     results = []
     for name, opponent in (("random", random_player), ("blocker", blocking_player)):
         first = win_rate(network, opponent, network_first=True)
@@ -205,14 +287,32 @@ def print_benchmark(population: list[Individual]) -> None:
     print("  Best network wins  " + "  |  ".join(results))
 
 
+# ---- Evolution -------------------------------------------------------------------
+
+
 def main() -> None:
+    if WORKERS > 1:
+        # "spawn" starts clean processes (forking a process that has loaded PyTorch is
+        # unreliable on macOS). They're started once and reused every generation.
+        with multiprocessing.get_context("spawn").Pool(WORKERS) as pool:
+            evolve(pool)
+    else:
+        evolve(None)
+
+
+def evolve(pool: Pool | None) -> None:
     population = [random_individual() for _ in range(POPULATION_SIZE)]
-    evaluate_population(population)
+    champions: list[np.ndarray] = []  # each generation's best genome, most recent last
+    evaluate_population(population, champions, pool)
     print("Generation 0 (random networks)")
     print_benchmark(population)
 
     for generation in range(1, GENERATIONS + 1):
-        winners = tools.selTournament(population, len(population), tournsize=TOURNAMENT_SIZE)
+        champions.append(np.array(best_of(population), dtype=np.float32))
+        del champions[:-CHAMPIONS_KEPT]
+
+        elites = [copy.deepcopy(ind) for ind in tools.selBest(population, ELITE_COUNT)]
+        winners = tools.selTournament(population, POPULATION_SIZE - ELITE_COUNT, tournsize=TOURNAMENT_SIZE)
         offspring: list[Individual] = [copy.deepcopy(ind) for ind in winners]
 
         for child1, child2 in zip(offspring[::2], offspring[1::2]):
@@ -223,12 +323,12 @@ def main() -> None:
             if random.random() < MUTATION_PROBABILITY:
                 tools.mutGaussian(mutant, mu=0, sigma=MUTATION_SIGMA, indpb=MUTATION_GENE_PROBABILITY)
 
-        # Fitness depends on who you play, so everyone is re-scored against the new generation.
-        evaluate_population(offspring)
-        population[:] = offspring
+        # Opponents change every generation, so everyone (elites included) is re-scored.
+        population = elites + offspring
+        evaluate_population(population, champions, pool)
 
-        scores = [ind.fitness.values[0] for ind in population]
-        print(f"Generation {generation}/{GENERATIONS}  best {max(scores):.0f}  mean {np.mean(scores):.0f}")
+        scores = [fitness_of(ind) for ind in population]
+        print(f"Generation {generation}/{GENERATIONS}  best {max(scores):.3f}  mean {np.mean(scores):.3f}")
         if generation % BENCHMARK_EVERY == 0:
             print_benchmark(population)
 
