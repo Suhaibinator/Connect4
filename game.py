@@ -1,13 +1,20 @@
-import random
-import pygame
-import numpy as np
-
+"""Connect 4 rules, with no user interface (see play.py for the pygame window)."""
 
 from enum import Enum
 
+import numpy as np
 
-PLAYER1_CHAR = "Y"
-PLAYER2_CHAR = "R"
+ROWS = 6
+COLUMNS = 7
+CONNECT = 4
+
+EMPTY = 0
+PLAYER1 = 1
+PLAYER2 = 2
+
+# (row step, column step) for horizontal, vertical and both diagonals.
+_DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
+
 
 class MoveResult(Enum):
     MOVE_MADE = 1
@@ -18,152 +25,96 @@ class MoveResult(Enum):
 
 
 class Game:
-    board: list
-    player1_moves = 0
-    player2_moves = 0
-    column_chips = []
+    """A game of Connect 4. Player 1 moves first; row 0 is the top of the board."""
 
-    def __init__(self):
-        self.board = [[""] * 7 for _ in range(6)]
-        self.column_chips = [0] * 7
+    def __init__(self) -> None:
+        self.board = np.zeros((ROWS, COLUMNS), dtype=np.int8)
+        self.column_heights = [0] * COLUMNS
+        self.player1_moves = 0
+        self.player2_moves = 0
+        self.result: MoveResult | None = None  # set once the game has ended
+        self.winning_cells: list[tuple[int, int]] = []
+        self.last_move: tuple[int, int] | None = None
+
+    @property
+    def num_moves(self) -> int:
+        return self.player1_moves + self.player2_moves
+
+    @property
+    def current_player(self) -> int:
+        return PLAYER1 if self.player1_moves == self.player2_moves else PLAYER2
+
+    @property
+    def is_over(self) -> bool:
+        return self.result is not None
+
+    def is_valid_move(self, column: int) -> bool:
+        return 0 <= column < COLUMNS and self.column_heights[column] < ROWS
+
+    def valid_moves(self) -> list[int]:
+        return [c for c in range(COLUMNS) if self.is_valid_move(c)]
 
     def vectorize_board(self) -> np.ndarray:
-        result = np.zeros((42,), dtype=np.float32)
-        for i, row in enumerate(self.board):
-            for j, cell in enumerate(row):
-                if cell == PLAYER1_CHAR:
-                    result[i * 7 + j] = 1
-                elif cell == PLAYER2_CHAR:
-                    result[i * 7 + j] = 2
-        return result
+        """The board as 42 floats, row by row from the top: 0 empty, 1 player 1, 2 player 2."""
+        return self.board.astype(np.float32).ravel()
 
-    def get_row(self, column: int) -> int:
-        if self.column_chips[column] == 6:
-            return -1
-        return 5 - self.column_chips[column]
+    def play(self, column: int) -> MoveResult:
+        """Drop the current player's chip into `column` (0-6).
 
-    def check_win(self, row: int, column: int) -> MoveResult:
-        # Check horizontal
-        count = 0
-        for i in range(7):
-            if self.board[row][i] == self.board[row][column]:
-                count += 1
-            else:
-                count = 0
-            if count == 4:
-                return (
-                    MoveResult.PLAYER1_WON
-                    if self.board[row][column] == PLAYER1_CHAR
-                    else MoveResult.PLAYER2_WON
-                )
+        A full column returns INVALID_MOVE and leaves the turn unchanged.
+        """
+        if self.is_over:
+            raise RuntimeError("The game is already over")
+        if not 0 <= column < COLUMNS:
+            raise ValueError(f"Column must be between 0 and {COLUMNS - 1}, got {column}")
+        if self.column_heights[column] == ROWS:
+            return MoveResult.INVALID_MOVE
 
-        # Check vertical
-        count = 0
-        for i in range(6):
-            if self.board[i][column] == self.board[row][column]:
-                count += 1
-            else:
-                count = 0
-            if count == 4:
-                return (
-                    MoveResult.PLAYER1_WON
-                    if self.board[row][column] == PLAYER1_CHAR
-                    else MoveResult.PLAYER2_WON
-                )
+        player = self.current_player
+        row = ROWS - 1 - self.column_heights[column]
+        self.board[row, column] = player
+        self.column_heights[column] += 1
+        if player == PLAYER1:
+            self.player1_moves += 1
+        else:
+            self.player2_moves += 1
+        self.last_move = (row, column)
 
-        # Check diagonals
-        for direction in [-1, 1]:
-            count = 0
-            for dr in range(-3, 4):
-                r, c = row + dr, column + dr * direction
-                if (
-                    0 <= r < 6
-                    and 0 <= c < 7
-                    and self.board[r][c] == self.board[row][column]
-                ):
-                    count += 1
-                else:
-                    count = 0
-                if count == 4:
-                    return (
-                        MoveResult.PLAYER1_WON
-                        if self.board[row][column] == PLAYER1_CHAR
-                        else MoveResult.PLAYER2_WON
-                    )
-
-        return MoveResult.MOVE_MADE
+        line = self._winning_line(row, column)
+        if line:
+            self.winning_cells = line
+            self.result = MoveResult.PLAYER1_WON if player == PLAYER1 else MoveResult.PLAYER2_WON
+        elif self.num_moves == ROWS * COLUMNS:
+            self.result = MoveResult.DRAW
+        return self.result if self.result is not None else MoveResult.MOVE_MADE
 
     def player1_move(self, column: int) -> MoveResult:
-        if self.player1_moves + self.player2_moves == 42:
-            return MoveResult.DRAW
-        if self.player1_moves == self.player2_moves:
-            self.player1_moves += 1
-            if column < 0 or column > 6:
-                raise Exception("Invalid column!")
-            row = self.get_row(column)
-            if row == -1:
-                return MoveResult.INVALID_MOVE
-            self.board[row][column] = PLAYER1_CHAR
-            self.column_chips[column] += 1
-            return self.check_win(row, column)
-        else:
-            raise Exception("Player 2's turn!")
+        return self._play_as(PLAYER1, column)
 
     def player2_move(self, column: int) -> MoveResult:
-        if self.player1_moves + self.player2_moves == 42:
-            return MoveResult.DRAW
-        if self.player1_moves > self.player2_moves:
-            self.player2_moves += 1
-            if column < 0 or column > 6:
-                raise Exception("Invalid column!")
-            row = self.get_row(column)
-            if row == -1:
-                return MoveResult.INVALID_MOVE
-            self.board[row][column] = PLAYER2_CHAR
-            self.column_chips[column] += 1
-            return self.check_win(row, column)
-        else:
-            raise Exception("Player 1's turn!")
+        return self._play_as(PLAYER2, column)
 
-    def draw_board(self, screen=None):
-        if screen is None:
-            screen = pygame.display.get_surface()
-        screen.fill((0, 0, 0))
-        for i in range(6):
-            for j in range(7):
-                if self.board[i][j] == "R":
-                    pygame.draw.circle(screen, (255, 0, 0), (j * 100 + 50, i * 100 + 50), 40)
-                elif self.board[i][j] == "Y":
-                    pygame.draw.circle(screen, (255, 255, 0), (j * 100 + 50, i * 100 + 50), 40)
-                else:
-                    pygame.draw.circle(screen, (255, 255, 255), (j * 100 + 50, i * 100 + 50), 40)
-        pygame.display.flip()
-        
+    def _play_as(self, player: int, column: int) -> MoveResult:
+        if self.current_player != player:
+            raise RuntimeError(f"It's player {self.current_player}'s turn")
+        return self.play(column)
+
+    def _winning_line(self, row: int, column: int) -> list[tuple[int, int]]:
+        """The cells of a line of 4+ through (row, column), or [] if there isn't one."""
+        player = self.board[row, column]
+        for dr, dc in _DIRECTIONS:
+            line = [(row, column)]
+            for sign in (1, -1):
+                r, c = row + dr * sign, column + dc * sign
+                while 0 <= r < ROWS and 0 <= c < COLUMNS and self.board[r, c] == player:
+                    line.append((r, c))
+                    r, c = r + dr * sign, c + dc * sign
+            if len(line) >= CONNECT:
+                return line
+        return []
+
+
 if __name__ == "__main__":
-    game = Game()
-    pygame.init()
-    screen = pygame.display.set_mode((700, 600))
-    pygame.display.set_caption("Connect 4")
-    game.draw_board(screen)
-    player1_move = True
-    move = None
-    while move not in {MoveResult.PLAYER1_WON, MoveResult.PLAYER2_WON, MoveResult.DRAW}:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                pygame.quit()
-                exit()
-            if event.type == pygame.MOUSEBUTTONUP:
-                if player1_move:
-                    move = game.player1_move(event.pos[0] // 100)
-                else:
-                    move = game.player2_move(event.pos[0] // 100)
-                game.draw_board(screen)
-                if move == MoveResult.PLAYER1_WON:
-                    print("Player 1 won!")
-                elif move == MoveResult.PLAYER2_WON:
-                    print("Player 2 won!")
-                elif move == MoveResult.INVALID_MOVE:
-                    print("Invalid move!")
-                elif move == MoveResult.DRAW:
-                    print("Draw!")
-                player1_move = not player1_move
+    from play import main
+
+    main()
