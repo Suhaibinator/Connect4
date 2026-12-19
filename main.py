@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from torch.nn import Module
 
 # Evolution
-POPULATION_SIZE = 100
+POPULATION_SIZE = 300
 GENERATIONS = 1000
 ELITE_COUNT = 5  # best networks copied into the next generation unchanged
 CROSSOVER_PROBABILITY = 0.5
@@ -37,12 +37,13 @@ MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
 TOURNAMENT_SIZE = 3
 
 # Fitness: each network plays every opponent below once from each side.
-# By default only the fixed opponents: in a sweep of setups, scoring networks against
-# each other (peers, champions) was what kept them from learning to beat the blocker.
+# By default only the blocker: in a sweep of setups, scoring networks against each
+# other (peers, champions) was what kept them from learning to beat the blocker, and
+# networks trained on the blocker alone still beat the random player about 93% of the time.
 PEER_OPPONENTS = 0  # networks from the same generation
 CHAMPION_OPPONENTS = 0  # past generations' best networks
 CHAMPIONS_KEPT = 50  # how many recent champions to draw from
-RANDOM_OPPONENT_PAIRS = 5  # pairs of games against random_player
+RANDOM_OPPONENT_PAIRS = 0  # pairs of games against random_player
 BLOCKER_OPPONENT_PAIRS = 20  # pairs of games against blocking_player
 
 # Points per game; fitness is the average.
@@ -81,7 +82,7 @@ BENCHMARK_GAMES = 200  # per opponent, per side
 # The network (neural_net.YourNetwork with these sizes): the board's cells in, two
 # hidden layers, a score per column out. Training runs it in numpy (column_scores),
 # so neither this module nor its worker processes need to load PyTorch.
-LAYER_SIZES = (ROWS * COLUMNS, 10, 5, COLUMNS)
+LAYER_SIZES = (ROWS * COLUMNS, 32, 16, COLUMNS)
 
 # Shapes of the network's weights and biases, in the order a genome stores them
 # (the order of YourNetwork.parameters(): each layer's weight matrix, then its bias).
