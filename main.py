@@ -3,13 +3,14 @@
 import copy
 import pickle
 import random
+from collections.abc import Callable
 
 import numpy as np
 from deap import base, creator, tools
 from torch import from_numpy
 from torch.nn import Module
 
-from game import Game, MoveResult
+from game import PLAYER1, PLAYER2, Game, MoveResult
 from neural_net import YourNetwork
 
 POPULATION_SIZE = 100
@@ -17,6 +18,8 @@ GENERATIONS = 1000
 GAMES_PER_EVALUATION = 50
 CROSSOVER_PROBABILITY = 0.5
 MUTATION_PROBABILITY = 0.2
+BENCHMARK_EVERY = 25  # generations
+BENCHMARK_GAMES = 200  # per opponent, per side
 
 GAME_OVER = {
     MoveResult.PLAYER1_WON,
@@ -52,15 +55,27 @@ def genotype_to_phenotype(vector: list[float]) -> Module:
     return net
 
 
-def choose_column(params: Params, board: np.ndarray) -> int:
-    """The move YourNetwork.forward would pick, computed in numpy.
+def column_scores(params: Params, board: np.ndarray) -> np.ndarray:
+    """The network's score for each column, computed in numpy.
 
     For a network this small, numpy is many times faster than PyTorch.
     """
     w1, b1, w2, b2, w3, b3 = params
     hidden = np.tanh(w1 @ board + b1)
     hidden = np.tanh(w2 @ hidden + b2)
-    return int(np.argmax(w3 @ hidden + b3))
+    return w3 @ hidden + b3
+
+
+def choose_column(params: Params, board: np.ndarray) -> int:
+    """The move YourNetwork.forward would pick: the highest-scoring column."""
+    return int(np.argmax(column_scores(params, board)))
+
+
+def load_best(path: str = "population.pkl") -> Params:
+    """The highest-fitness network from a population saved by a training run."""
+    with open(path, "rb") as f:
+        population = pickle.load(f)
+    return decode(max(population, key=lambda individual: individual.fitness.values[0]))
 
 
 def play_game(player1: Params, player2: Params) -> tuple[MoveResult, int]:
@@ -96,6 +111,75 @@ def evaluate_population(population: list) -> None:
         individual.fitness.values = evaluate(params, decoded)
 
 
+# ---- Benchmark: the best network against fixed opponents ---------------------
+# Fitness only compares networks with their own generation, so it can't show
+# whether the population as a whole is getting better. These opponents never
+# change, so the best network's win rate against them can.
+
+Player = Callable[[Game], int]  # picks a column for the player to move
+
+
+def network_player(params: Params) -> Player:
+    return lambda game: choose_column(params, game.vectorize_board())
+
+
+def random_player(game: Game) -> int:
+    return random.choice(game.valid_moves())
+
+
+def blocking_player(game: Game) -> int:
+    """Win if possible, otherwise block the opponent's winning move, otherwise play randomly."""
+    me = game.current_player
+    opponent = PLAYER2 if me == PLAYER1 else PLAYER1
+    moves = game.valid_moves()
+    for player in (me, opponent):
+        for column in moves:
+            if game.would_win(column, player):
+                return column
+    return random.choice(moves)
+
+
+def play_match(first: Player, second: Player) -> int:
+    """Play one game and return the winner (PLAYER1 or PLAYER2), or 0 for a draw.
+
+    A move into a full column loses the game.
+    """
+    game = Game()
+    players = {PLAYER1: first, PLAYER2: second}
+    while True:
+        mover = game.current_player
+        result = game.play(players[mover](game))
+        if result == MoveResult.INVALID_MOVE:
+            return PLAYER2 if mover == PLAYER1 else PLAYER1
+        if result == MoveResult.PLAYER1_WON:
+            return PLAYER1
+        if result == MoveResult.PLAYER2_WON:
+            return PLAYER2
+        if result == MoveResult.DRAW:
+            return 0
+
+
+def win_rate(network: Player, opponent: Player, network_first: bool) -> float:
+    wins = 0
+    for _ in range(BENCHMARK_GAMES):
+        if network_first:
+            wins += play_match(network, opponent) == PLAYER1
+        else:
+            wins += play_match(opponent, network) == PLAYER2
+    return wins / BENCHMARK_GAMES
+
+
+def print_benchmark(population: list) -> None:
+    best = max(population, key=lambda individual: individual.fitness.values[0])
+    network = network_player(decode(best))
+    results = []
+    for name, opponent in (("random", random_player), ("blocker", blocking_player)):
+        first = win_rate(network, opponent, network_first=True)
+        second = win_rate(network, opponent, network_first=False)
+        results.append(f"vs {name}: {first:4.0%} first, {second:4.0%} second")
+    print("  Best network wins  " + "  |  ".join(results))
+
+
 creator.create("FitnessMax", base.Fitness, weights=(1.0,))
 creator.create("Individual", list, fitness=creator.FitnessMax)
 
@@ -117,6 +201,8 @@ toolbox.register("select", tools.selTournament, tournsize=3)
 def main() -> None:
     population = toolbox.population(n=POPULATION_SIZE)
     evaluate_population(population)
+    print("Generation 0 (random networks)")
+    print_benchmark(population)
 
     for generation in range(1, GENERATIONS + 1):
         offspring = [toolbox.clone(ind) for ind in toolbox.select(population, len(population))]
@@ -135,6 +221,8 @@ def main() -> None:
 
         scores = [ind.fitness.values[0] for ind in population]
         print(f"Generation {generation}/{GENERATIONS}  best {max(scores):.0f}  mean {np.mean(scores):.0f}")
+        if generation % BENCHMARK_EVERY == 0:
+            print_benchmark(population)
 
     with open("population.pkl", "wb") as f:
         pickle.dump(population, f)

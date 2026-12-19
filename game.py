@@ -54,6 +54,17 @@ class Game:
     def valid_moves(self) -> list[int]:
         return [c for c in range(COLUMNS) if self.is_valid_move(c)]
 
+    def would_win(self, column: int, player: int) -> bool:
+        """Whether `player` dropping a chip in `column` would complete a line of four."""
+        if not self.is_valid_move(column):
+            return False
+        row = ROWS - 1 - self.column_heights[column]
+        self.board[row, column] = player
+        try:
+            return bool(self._winning_line(row, column))
+        finally:
+            self.board[row, column] = EMPTY
+
     def vectorize_board(self) -> np.ndarray:
         """The board as 42 floats, row by row from the top: 0 empty, 1 player 1, 2 player 2."""
         return self.board.astype(np.float32).ravel()
