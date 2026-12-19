@@ -52,11 +52,14 @@ def _cell_bit(column: int, height: int) -> int:
 
 
 @njit(cache=True)
-def _window_move(genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover: int, heights: np.ndarray, h1: np.ndarray) -> int:
+def _window_move(
+    genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover: int, heights: np.ndarray, h1: np.ndarray, scores: np.ndarray
+) -> int:
     """main.network_move for a "window" network: the same small network scores each
     column from the 7 x 7 cells around where a chip dropped there would land (inputs
     +1 mine, -1 theirs, 0 empty, then a 1 for each window cell off the board).
-    Returns the highest-scoring column that has room (first one on ties).
+    Returns the highest-scoring column that has room (first one on ties), and puts every
+    column's score in `scores` (-inf for full columns).
     """
     hidden1, hidden2 = sizes[0], sizes[1]
     inputs = 2 * WINDOW_CELLS
@@ -71,6 +74,7 @@ def _window_move(genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover:
     best_score = np.float32(0.0)
     for column in range(COLUMNS):
         height = heights[column]
+        scores[column] = -np.inf
         if height == ROWS:
             continue
         for i in range(hidden1):
@@ -102,6 +106,7 @@ def _window_move(genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover:
             for j in range(hidden1):
                 total += genome[row_start + j] * h1[j]
             score += genome[w3 + i] * np.tanh(total)
+        scores[column] = score
         if best_column < 0 or score > best_score:
             best_column, best_score = column, score
     return best_column
@@ -109,9 +114,16 @@ def _window_move(genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover:
 
 @njit(cache=True)
 def _network_move(
-    genome: np.ndarray, sizes: np.ndarray, first_layer: np.ndarray, heights: np.ndarray, h1: np.ndarray, h2: np.ndarray
+    genome: np.ndarray,
+    sizes: np.ndarray,
+    first_layer: np.ndarray,
+    heights: np.ndarray,
+    h1: np.ndarray,
+    h2: np.ndarray,
+    scores: np.ndarray,
 ) -> int:
-    """main.network_move for an "mlp" network: the highest-scoring column that has room (first one on ties).
+    """main.network_move for an "mlp" network: the highest-scoring column that has room
+    (first one on ties). Puts every column's score in `scores` (-inf for full columns).
 
     first_layer: W1 x for the network's input x = encode(game), kept up to date by
     _update_first_layer as chips are played. h1, h2: scratch space for the hidden layers
@@ -135,6 +147,7 @@ def _network_move(
     best_column = -1
     best_score = np.float32(0.0)
     for column in range(COLUMNS):
+        scores[column] = -np.inf
         if heights[column] == ROWS:
             continue
         total = np.float32(0.0)
@@ -142,6 +155,7 @@ def _network_move(
         for j in range(hidden2):
             total += genome[row_start + j] * h2[j]
         score = total + genome[b3 + column]
+        scores[column] = score
         if best_column < 0 or score > best_score:
             best_column, best_score = column, score
     return best_column
@@ -268,6 +282,85 @@ def _note_tactics(bits: np.ndarray, mover: int, heights: np.ndarray, column: int
 
 
 @njit(cache=True)
+def _sample_column(scores: np.ndarray, temperature: float) -> int:
+    """A column drawn with probability proportional to exp(score / temperature), among
+    those with room (main.TRAINING_TEMPERATURE).
+    """
+    best = -np.inf
+    for column in range(COLUMNS):
+        if scores[column] > best:
+            best = scores[column]
+    total = 0.0
+    for column in range(COLUMNS):
+        if scores[column] > -np.inf:
+            total += np.exp((scores[column] - best) / temperature)
+    pick = np.random.random() * total
+    last = -1
+    for column in range(COLUMNS):
+        if scores[column] > -np.inf:
+            last = column
+            pick -= np.exp((scores[column] - best) / temperature)
+            if pick < 0:
+                return column
+    return last
+
+
+@njit(cache=True)
+def _win_count(player_bits: int, heights: np.ndarray) -> int:
+    """How many columns the player could win in by playing there now."""
+    count = 0
+    for column in range(COLUMNS):
+        if heights[column] < ROWS and _has_four(player_bits | _cell_bit(column, heights[column])):
+            count += 1
+    return count
+
+
+@njit(cache=True)
+def _allows_fork(bits: np.ndarray, me: int, heights: np.ndarray, column: int) -> bool:
+    """Whether, after `me` plays `column`, the opponent can win at once, or play a move
+    that leaves it two winning moves (a fork) while `me` has no win of its own.
+    """
+    them = 3 - me
+    mine = bits[me] | _cell_bit(column, heights[column])
+    heights[column] += 1
+    allows = _win_count(bits[them], heights) > 0
+    if not allows:
+        for reply in range(COLUMNS):
+            if heights[reply] == ROWS:
+                continue
+            theirs = bits[them] | _cell_bit(reply, heights[reply])
+            heights[reply] += 1
+            if _win_count(mine, heights) == 0 and _win_count(theirs, heights) >= 2:
+                allows = True
+            heights[reply] -= 1
+            if allows:
+                break
+    heights[column] -= 1
+    return allows
+
+
+@njit(cache=True)
+def _note_forks(bits: np.ndarray, me: int, heights: np.ndarray, column: int, stats: np.ndarray) -> None:
+    """Count positions (with no immediate win for either side) where some moves let the
+    opponent set up a fork and some don't (stats[4]), and whether the tracked player
+    chose one that doesn't (stats[5]).
+    """
+    if _win_count(bits[me], heights) > 0 or _win_count(bits[3 - me], heights) > 0:
+        return
+    safe = unsafe = False
+    for c in range(COLUMNS):
+        if heights[c] < ROWS:
+            if _allows_fork(bits, me, heights, c):
+                unsafe = True
+            else:
+                safe = True
+    if safe and unsafe:
+        stats[4] += 1
+        if 0 <= column < COLUMNS and heights[column] < ROWS and not _allows_fork(bits, me, heights, column):
+            stats[5] += 1
+
+
+@njit(cache=True)
 def _play_match(
     genomes: np.ndarray,
     sizes: np.ndarray,
@@ -280,15 +373,18 @@ def _play_match(
     h2: np.ndarray,
     track: int,
     stats: np.ndarray,
+    temperature: float,
 ) -> tuple[int, int]:
     """main.play_match: one game between the players with codes `first` (moves first) and `second`.
 
     Returns the winner (1, 2, or 0 for a draw) and the number of moves played.
     A move into a full column loses the game. first_layers: scratch space, a row per player;
     h1, h2: scratch space for _network_move. If `track` is 1 or 2, that player's tactics
-    are counted into `stats` (see _note_tactics).
+    are counted into `stats` (see _note_tactics and _note_forks). If `temperature` is
+    above 0, networks draw their moves with _sample_column instead of taking the top score.
     """
     window = sizes[2] == WINDOW
+    scores = np.empty(COLUMNS, dtype=np.float32)
     bits[1] = 0
     bits[2] = 0
     heights[:] = 0
@@ -298,9 +394,11 @@ def _play_match(
         player = first if mover == 1 else second
         if player >= 0:
             if window:
-                column = _window_move(genomes[player], sizes, bits, mover, heights, h1)
+                column = _window_move(genomes[player], sizes, bits, mover, heights, h1, scores)
             else:
-                column = _network_move(genomes[player], sizes, first_layers[mover], heights, h1, h2)
+                column = _network_move(genomes[player], sizes, first_layers[mover], heights, h1, h2, scores)
+            if temperature > 0:
+                column = _sample_column(scores, temperature)
         elif player == RANDOM_PLAYER:
             column = _random_move(heights)
         elif player == BLOCKING_PLAYER:
@@ -309,6 +407,7 @@ def _play_match(
             column = _lookahead_move(bits, mover, heights, LOOKAHEAD_PLAYER - player)
         if mover == track:
             _note_tactics(bits, mover, heights, column, stats)
+            _note_forks(bits, mover, heights, column, stats)
         if column < 0 or column >= COLUMNS or heights[column] == ROWS:
             return 3 - mover, moves
         bits[mover] |= _cell_bit(column, heights[column])
@@ -343,13 +442,14 @@ def opponent_points(
     win_points: float,
     draw_points: float,
     loss_survival_points: float,
+    temperature: float,
 ) -> np.ndarray:
     """main.opponent_points for the network genomes[0]: for each opponent, the points
     from two games against it, one moving first and one moving second.
 
     genomes: float32 table of genomes, one per row. sizes: the two hidden layer sizes and the network kind.
     opponents: a player code per opponent: k (>= 1) for the network genomes[k],
-    RANDOM_PLAYER or BLOCKING_PLAYER. seed: seeds the random and blocking players' choices.
+    RANDOM_PLAYER or BLOCKING_PLAYER. seed: seeds the random choices. temperature: see _play_match.
     """
     np.random.seed(seed)
     bits = np.zeros(3, dtype=np.int64)
@@ -361,9 +461,9 @@ def opponent_points(
     points = np.zeros(len(opponents))
     for i in range(len(opponents)):
         opponent = opponents[i]
-        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 0, no_stats)
+        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 0, no_stats, temperature)
         first = _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
-        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 0, no_stats)
+        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 0, no_stats, temperature)
         points[i] = first + _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
     return points
 
@@ -379,7 +479,7 @@ def evaluate_genome(
     loss_survival_points: float,
 ) -> float:
     """main.evaluate for the network genomes[0]: average points per game (see opponent_points)."""
-    points = opponent_points(genomes, sizes, opponents, seed, win_points, draw_points, loss_survival_points)
+    points = opponent_points(genomes, sizes, opponents, seed, win_points, draw_points, loss_survival_points, 0.0)
     return points.sum() / (2 * len(opponents))
 
 
@@ -389,7 +489,7 @@ def win_count(
 ) -> int:
     """main.win_count: how many of `games` games the network `genome` wins against the
     fixed opponent with code `opponent`, always moving first or always second. Adds the
-    network's tactics in these games to `stats` (see _note_tactics).
+    network's tactics in these games to `stats` (see _note_tactics and _note_forks).
     """
     np.random.seed(seed)
     genomes = genome.reshape(1, -1)
@@ -401,9 +501,9 @@ def win_count(
     wins = 0
     for _ in range(games):
         if network_first:
-            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 1, stats)
+            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 1, stats, 0.0)
             wins += winner == 1
         else:
-            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 2, stats)
+            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 2, stats, 0.0)
             wins += winner == 2
     return wins

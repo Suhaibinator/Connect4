@@ -52,6 +52,14 @@ BLOCKER_FADE_GENERATIONS = 0
 HALL_OF_FAME_EVERY = 1  # add the generation's best network every this many generations
 HALL_OF_FAME_SIZE = 50  # once full, each new network replaces a random one
 
+# In training games, a network plays a column drawn with probability proportional to
+# exp(score / TRAINING_TEMPERATURE), instead of always its top-scoring column. Without
+# it, two networks only ever play the same two games, so evolution can win by
+# memorising lines rather than by reading the board. The network's own scores set the
+# odds, so evolution can make it as decisive as it likes. 0 = always the top column.
+# Benchmarks and play.py always use the top column.
+TRAINING_TEMPERATURE = 0.0
+
 # Competitive fitness sharing: points against an opponent that everyone plays (hall of
 # fame networks, fixed players) are divided by the population's average against it, so
 # beating an opponent few others beat is worth more. Keeps different strategies alive.
@@ -227,17 +235,22 @@ def choose_column(params: Params, board: np.ndarray) -> int:
     return int(np.argmax(column_scores(params, board)))
 
 
-def network_move(params: Params, game: Game) -> int:
-    """The network's move: its highest-scoring column that has room."""
+def network_move(params: Params, game: Game, temperature: float = 0.0) -> int:
+    """The network's move: its highest-scoring column that has room. With a temperature
+    above 0, a column drawn with probability proportional to exp(score / temperature).
+    """
     scores = column_scores(params, encode(game))
     for column in range(COLUMNS):
         if game.column_heights[column] == ROWS:
             scores[column] = -np.inf
-    return int(np.argmax(scores))
+    if temperature <= 0:
+        return int(np.argmax(scores))
+    weights = np.exp((scores - scores.max()) / temperature)
+    return random.choices(range(COLUMNS), weights=weights.tolist())[0]
 
 
-def network_player(params: Params) -> Player:
-    return lambda game: network_move(params, game)
+def network_player(params: Params, temperature: float = 0.0) -> Player:
+    return lambda game: network_move(params, game, temperature)
 
 
 def load_best(path: str = "population.pkl") -> Params:
@@ -360,7 +373,7 @@ def _network(row: int, generation_id: int) -> Player:
         _networks_generation = generation_id
     if row not in _networks:
         assert _table is not None
-        _networks[row] = network_player(decode(_table[row].copy()))
+        _networks[row] = network_player(decode(_table[row].copy()), TRAINING_TEMPERATURE)
     return _networks[row]
 
 
@@ -404,6 +417,7 @@ def _evaluate_compiled(index: int, opponent_rows: list[int], blocker_pairs: int)
         WIN_POINTS,
         DRAW_POINTS,
         LOSS_SURVIVAL_POINTS,
+        TRAINING_TEMPERATURE,
     )
 
 
@@ -706,8 +720,10 @@ def benchmark_wins(parts: list[tuple[str, bool, int]]) -> list[tuple[int, int]]:
 # With COMPILED, the benchmark also has two opponents that look ahead (only for
 # measuring, never in training): "look2" sees forced wins and losses 2 moves ahead, and
 # "look4" 4 moves ahead; otherwise they play randomly. And from the network's games
-# against TACTICS_OPPONENT, how often it takes a win it has, and blocks the opponent's
-# only winning move when it has no win itself. Again only measured, never rewarded.
+# against TACTICS_OPPONENT, how often it takes a win it has, blocks the opponent's only
+# winning move when it has no win itself, and stops a fork (when some of its moves would
+# let the opponent make two winning threats at once, and others wouldn't, whether it
+# picks one that doesn't). Again only measured, never rewarded.
 LOOKAHEAD_OPPONENTS = {"look2": 1, "look4": 3}  # name: search depth (moves ahead - 1)
 TACTICS_OPPONENT = "look4"
 
@@ -734,7 +750,7 @@ def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> 
     tactic_counts = None
     if COMPILED:
         genes = np.asarray(genome, dtype=np.float32)
-        stats = {name: np.zeros(4, dtype=np.int64) for name in names}
+        stats = {name: np.zeros(6, dtype=np.int64) for name in names}
         wins = [_compiled_win_count(genes, name, first, BENCHMARK_GAMES, stats[name]) for name, first in matchups]
         tactic_counts = stats[TACTICS_OPPONENT]
     elif pool is None:
@@ -752,8 +768,11 @@ def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> 
     rates = iter(count / BENCHMARK_GAMES for count in wins)
     line = "  Best network wins (first/second)  " + "  ".join(f"{name} {next(rates):.0%}/{next(rates):.0%}" for name in names)
     if tactic_counts is not None:
-        chances, takes, threats, blocks = tactic_counts.tolist()
-        line += f"  |  vs {TACTICS_OPPONENT}: takes wins {takes / max(chances, 1):.0%}, blocks {blocks / max(threats, 1):.0%}"
+        chances, takes, threats, blocks, forks, stopped = tactic_counts.tolist()
+        line += (
+            f"  |  vs {TACTICS_OPPONENT}: takes wins {takes / max(chances, 1):.0%}, blocks {blocks / max(threats, 1):.0%},"
+            f" stops forks {stopped / max(forks, 1):.0%}"
+        )
     return line
 
 
