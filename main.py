@@ -91,10 +91,26 @@ WORKERS = performance_cores() if COMPILED else os.cpu_count() or 1
 BENCHMARK_EVERY = 25  # generations
 BENCHMARK_GAMES = 200  # per opponent, per side
 
-# The network (neural_net.YourNetwork with these sizes): the board's cells in, two
-# hidden layers, a score per column out. Training runs it in numpy (column_scores),
-# so neither this module nor its worker processes need to load PyTorch.
-LAYER_SIZES = (ROWS * COLUMNS, 32, 16, COLUMNS)
+# The network: how it sees the board. Either way it's neural_net.YourNetwork with
+# LAYER_SIZES, and it plays its highest-scoring column that has room.
+# - "window": one small network scores each column from the 7 x 7 cells centred on the
+#   cell a chip dropped there would land in (+1 mine, -1 theirs, 0 empty, and a 1 for
+#   each window cell off the board). The same weights score every column, so a pattern
+#   it learns, like three in a row with a gap, counts wherever it appears. Networks
+#   evolve to take wins and block threats far more readily this way.
+# - "mlp": one network sees all 42 cells and outputs a score per column.
+NETWORK = "window"
+HIDDEN_SIZES = (16, 8)
+WINDOW_SIZE = 7  # must match fast_eval.WINDOW_SIZE
+WINDOW_CELLS = WINDOW_SIZE * WINDOW_SIZE
+if NETWORK == "window":
+    LAYER_SIZES = (2 * WINDOW_CELLS, *HIDDEN_SIZES, 1)
+elif NETWORK == "mlp":
+    LAYER_SIZES = (ROWS * COLUMNS, *HIDDEN_SIZES, COLUMNS)
+else:
+    raise ValueError(f"unknown NETWORK {NETWORK!r}")
+# Training runs the network in numpy (column_scores) or Numba, so neither this module
+# nor its worker processes need to load PyTorch.
 
 # Shapes of the network's weights and biases, in the order a genome stores them
 # (the order of YourNetwork.parameters(): each layer's weight matrix, then its bias).
@@ -149,7 +165,8 @@ def decode(vector: list[float] | np.ndarray) -> Params:
 def genotype_to_phenotype(vector: list[float]) -> "Module":
     """Build a PyTorch network from a genome, e.g. to use a trained individual elsewhere.
 
-    Feed it encode(game). It picks the top column even if that column is full.
+    Feed it encode(game). It picks the top column even if that column is full (and with
+    a "window" network, a full column's score means nothing).
     """
     from torch import from_numpy
 
@@ -164,20 +181,45 @@ def genotype_to_phenotype(vector: list[float]) -> "Module":
     return net
 
 
+# For "window" networks: the board view padded with 3 rows below and 4 above (so even a
+# full column's window fits) and 3 columns on each side, and the matching off-board flags.
+_PAD = ((WINDOW_SIZE // 2, WINDOW_SIZE // 2 + 1), (WINDOW_SIZE // 2, WINDOW_SIZE // 2))
+_OFF_BOARD_WINDOWS = np.lib.stride_tricks.sliding_window_view(
+    np.pad(np.zeros((ROWS, COLUMNS), dtype=np.float32), _PAD, constant_values=1), (WINDOW_SIZE, WINDOW_SIZE)
+)
+_ALL_COLUMNS = np.arange(COLUMNS)
+
+
 def encode(game: Game) -> np.ndarray:
-    """The network's input: the board seen by the player to move (+1 mine, -1 theirs, 0 empty)."""
-    return game.perspective(game.current_player)
+    """The network's input, from the view of the player to move (+1 mine, -1 theirs, 0 empty).
+
+    "mlp": the 42 cells, top row first. "window": a row per column, the 7 x 7 window
+    around that column's landing cell (bottom row first), then its off-board flags.
+    """
+    view = game.perspective(game.current_player)
+    if NETWORK == "mlp":
+        return view
+    board = np.pad(view.reshape(ROWS, COLUMNS)[::-1], _PAD)  # bottom row first
+    windows = np.lib.stride_tricks.sliding_window_view(board, (WINDOW_SIZE, WINDOW_SIZE))
+    heights = np.asarray(game.column_heights)
+    cells = windows[heights, _ALL_COLUMNS].reshape(COLUMNS, WINDOW_CELLS)
+    off_board = _OFF_BOARD_WINDOWS[heights, _ALL_COLUMNS].reshape(COLUMNS, WINDOW_CELLS)
+    return np.concatenate([cells, off_board], axis=1)
 
 
 def column_scores(params: Params, board: np.ndarray) -> np.ndarray:
-    """The network's score for each column, computed in numpy.
+    """The network's score for each column, computed in numpy, from encode(game).
 
     For a network this small, numpy is many times faster than PyTorch.
     """
     w1, b1, w2, b2, w3, b3 = params
-    hidden = np.tanh(w1 @ board + b1)
-    hidden = np.tanh(w2 @ hidden + b2)
-    return w3 @ hidden + b3
+    if NETWORK == "mlp":
+        hidden = np.tanh(w1 @ board + b1)
+        hidden = np.tanh(w2 @ hidden + b2)
+        return w3 @ hidden + b3
+    hidden = np.tanh(board @ w1.T + b1)  # a row per column
+    hidden = np.tanh(hidden @ w2.T + b2)
+    return (hidden @ w3.T + b3).ravel()
 
 
 def choose_column(params: Params, board: np.ndarray) -> int:
@@ -334,9 +376,9 @@ def score_network(generation_id: int, champion_rows: list[int], blocker_pairs: i
     return np.array(opponent_points(_network(index, generation_id), opponents))
 
 
-# fast_eval's inputs that don't change: the hidden layer sizes, and (by the number of
-# network opponents and blocker pairs) the opponent codes.
-_HIDDEN_SIZES = np.array([PARAM_SHAPES[0][0], PARAM_SHAPES[2][0]], dtype=np.int64)
+# fast_eval's inputs that don't change: the hidden layer sizes and network kind, and
+# (by the number of network opponents and blocker pairs) the opponent codes.
+_NETWORK_SIZES = np.array([*HIDDEN_SIZES, 1 if NETWORK == "window" else 0], dtype=np.int64)
 _compiled_opponents: dict[tuple[int, int], np.ndarray] = {}
 
 
@@ -356,7 +398,7 @@ def _evaluate_compiled(index: int, opponent_rows: list[int], blocker_pairs: int)
         _compiled_opponents[key] = opponents
     return fast_eval.opponent_points(
         genomes,
-        _HIDDEN_SIZES,
+        _NETWORK_SIZES,
         opponents,
         random.getrandbits(63),
         WIN_POINTS,
@@ -661,70 +703,40 @@ def benchmark_wins(parts: list[tuple[str, bool, int]]) -> list[tuple[int, int]]:
     return wins
 
 
-def _compiled_win_count(genome: np.ndarray, name: str, network_first: bool, games: int) -> int:
-    """win_count by fast_eval."""
+# With COMPILED, the benchmark also has two opponents that look ahead (only for
+# measuring, never in training): "look2" sees forced wins and losses 2 moves ahead, and
+# "look4" 4 moves ahead; otherwise they play randomly. And from the network's games
+# against TACTICS_OPPONENT, how often it takes a win it has, and blocks the opponent's
+# only winning move when it has no win itself. Again only measured, never rewarded.
+LOOKAHEAD_OPPONENTS = {"look2": 1, "look4": 3}  # name: search depth (moves ahead - 1)
+TACTICS_OPPONENT = "look4"
+
+
+def _compiled_win_count(genome: np.ndarray, name: str, network_first: bool, games: int, stats: np.ndarray) -> int:
+    """win_count by fast_eval; adds the network's tactics to `stats` (fast_eval._note_tactics)."""
     import fast_eval
 
-    code = {"random": fast_eval.RANDOM_PLAYER, "blocker": fast_eval.BLOCKING_PLAYER}[name]
-    return fast_eval.win_count(genome, _HIDDEN_SIZES, code, network_first, games, random.getrandbits(63))
-
-
-# Tactics: how often a network takes a win it has, and blocks the opponent's only
-# winning move when it has no win of its own. These are only measured, never rewarded:
-# they show whether such play emerges from playing for wins.
-TACTICS_POSITIONS = 2000  # of each kind
-_tactics: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-
-
-def tactics_positions() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Positions from random games (the same ones every time): the network's inputs, the
-    full columns, the right columns, and whether each position is a win (else a block).
-    """
-    global _tactics
-    if _tactics is None:
-        rng = random.Random(4)
-        boards, full, right, is_win = [], [], [], []
-        wins = blocks = 0
-        while wins < TACTICS_POSITIONS or blocks < TACTICS_POSITIONS:
-            game = Game()
-            while not game.is_over:
-                me = game.current_player
-                mine = game.winning_moves(me)
-                theirs = game.winning_moves(PLAYER2 if me == PLAYER1 else PLAYER1)
-                answer = mine if mine else theirs if len(theirs) == 1 else []
-                if answer and (wins if mine else blocks) < TACTICS_POSITIONS:
-                    boards.append(encode(game))
-                    full.append([height == ROWS for height in game.column_heights])
-                    right.append([column in answer for column in range(COLUMNS)])
-                    is_win.append(bool(mine))
-                    wins, blocks = wins + bool(mine), blocks + (not mine)
-                game.play(rng.choice(game.valid_moves()))
-        _tactics = np.array(boards), np.array(full), np.array(right), np.array(is_win)
-    return _tactics
-
-
-def tactics(genome: list[float] | np.ndarray) -> tuple[float, float]:
-    """How often the network takes a win it has, and blocks a single winning move of the opponent's."""
-    boards, full, right, is_win = tactics_positions()
-    w1, b1, w2, b2, w3, b3 = decode(genome)
-    hidden = np.tanh(boards @ w1.T + b1)
-    hidden = np.tanh(hidden @ w2.T + b2)
-    scores = hidden @ w3.T + b3
-    scores[full] = -np.inf
-    correct = right[np.arange(len(scores)), np.argmax(scores, axis=1)]
-    return float(correct[is_win].mean()), float(correct[~is_win].mean())
+    if name in LOOKAHEAD_OPPONENTS:
+        code = fast_eval.LOOKAHEAD_PLAYER - LOOKAHEAD_OPPONENTS[name]
+    else:
+        code = {"random": fast_eval.RANDOM_PLAYER, "blocker": fast_eval.BLOCKING_PLAYER}[name]
+    return fast_eval.win_count(genome, _NETWORK_SIZES, code, network_first, games, random.getrandbits(63), stats)
 
 
 def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> str:
     """The benchmark line for one network (BENCHMARK_GAMES per opponent and side).
 
-    With COMPILED, fast_eval plays the games here (it takes a couple of milliseconds);
-    otherwise they're shared across `pool` if given.
+    With COMPILED, fast_eval plays the games here; otherwise they're shared across
+    `pool` if given, and there are no look-ahead opponents or tactics.
     """
-    matchups = [(name, first) for name in BENCHMARK_OPPONENTS for first in (True, False)]
+    names = list(BENCHMARK_OPPONENTS) + (list(LOOKAHEAD_OPPONENTS) if COMPILED else [])
+    matchups = [(name, first) for name in names for first in (True, False)]
+    tactic_counts = None
     if COMPILED:
         genes = np.asarray(genome, dtype=np.float32)
-        wins = [_compiled_win_count(genes, name, first, BENCHMARK_GAMES) for name, first in matchups]
+        stats = {name: np.zeros(4, dtype=np.int64) for name in names}
+        wins = [_compiled_win_count(genes, name, first, BENCHMARK_GAMES, stats[name]) for name, first in matchups]
+        tactic_counts = stats[TACTICS_OPPONENT]
     elif pool is None:
         network = network_player(decode(genome))
         wins = [win_count(network, BENCHMARK_OPPONENTS[name], first, BENCHMARK_GAMES) for name, first in matchups]
@@ -738,10 +750,11 @@ def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> 
                 part_wins[part] = count
         wins = [sum(count for (name, first, _), count in zip(parts, part_wins) if (name, first) == m) for m in matchups]
     rates = iter(count / BENCHMARK_GAMES for count in wins)
-    results = [f"vs {name}: {next(rates):4.0%} first, {next(rates):4.0%} second" for name in BENCHMARK_OPPONENTS]
-    takes, blocks = tactics(genome)
-    results.append(f"takes wins {takes:4.0%}, blocks {blocks:4.0%}")
-    return "  Best network wins  " + "  |  ".join(results)
+    line = "  Best network wins (first/second)  " + "  ".join(f"{name} {next(rates):.0%}/{next(rates):.0%}" for name in names)
+    if tactic_counts is not None:
+        chances, takes, threats, blocks = tactic_counts.tolist()
+        line += f"  |  vs {TACTICS_OPPONENT}: takes wins {takes / max(chances, 1):.0%}, blocks {blocks / max(threats, 1):.0%}"
+    return line
 
 
 def print_benchmark(population: list[Individual], pool: Workers | None = None) -> None:
