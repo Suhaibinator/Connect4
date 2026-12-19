@@ -35,11 +35,11 @@ The score is kept until you close the window.
 uv run main.py
 ```
 
-This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap), then saves the final population to `population.pkl`.
+This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). A full run takes a few minutes. The settings are constants at the top of `main.py`.
 
-- **Genome:** each individual is a flat list of floats, the weights of a small PyTorch network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs). The network reads the board and picks a column.
-- **Fitness:** each individual plays 50 games as the first player against random members of the population. It scores +100 for a win, −10 for a loss, −70 for choosing a full column, and +2 for every move played.
-- **Evolution:** tournament selection (size 3), two-point crossover (50%) and Gaussian mutation (20%). Fitness is computed in parallel across CPU cores.
+- **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs). The network reads the board and picks a column. During training the network runs in numpy, which is much faster than PyTorch for a network this small. `genotype_to_phenotype()` turns a genome back into a PyTorch network.
+- **Fitness:** each individual plays 50 games as the first player against random members of its own generation. It scores +100 for a win, −10 for a loss, −70 for choosing a full column, and +2 for every move played. Every individual is re-scored each generation, because its score depends on the opponents it meets.
+- **Evolution:** tournament selection (size 3), two-point crossover (50%) and Gaussian mutation (20%).
 
 ## Files
 
@@ -47,7 +47,7 @@ This evolves a population of 100 neural networks for 1000 generations with [DEAP
 | --- | --- |
 | `game.py` | The rules: board state, moves, wins and draws. No UI, so the training workers can import it cheaply. |
 | `play.py` | The pygame window. |
-| `neural_net.py` | The network the training evolves. |
+| `neural_net.py` | The network the training evolves (PyTorch definition). |
 | `main.py` | The genetic algorithm. |
 
 ## Using the rules in code
