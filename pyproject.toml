@@ -1,10 +1,14 @@
 [project]
 name = "connect4"
 version = "0.1.0"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     "deap>=1.4.4",
     "numpy>=2.5.5",
-    "pygame>=2.6.1",
+    "pygame-ce>=2.5.8",
     "torch>=2.16.0",
 ]
+
+[tool.uv]
+# sympy 1.14 (pulled in by torch) caps mpmath below 1.4; allow the latest release.
+override-dependencies = ["mpmath>=1.4.1"]

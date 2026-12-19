@@ -10,7 +10,7 @@ This project uses [uv](https://docs.astral.sh/uv/). With uv installed:
 uv sync
 ```
 
-This creates a `.venv` with Python 3.13 and the dependencies (numpy, PyTorch, DEAP, pygame).
+This creates a `.venv` with Python 3.14 and the dependencies (numpy, PyTorch, DEAP, and [pygame-ce](https://pyga.me), the maintained fork of pygame, imported as `pygame`).
 
 ## Play
 
