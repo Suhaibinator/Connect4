@@ -3,7 +3,8 @@
 import copy
 import pickle
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 import numpy as np
 from deap import base, creator, tools
@@ -18,6 +19,9 @@ GENERATIONS = 1000
 GAMES_PER_EVALUATION = 50
 CROSSOVER_PROBABILITY = 0.5
 MUTATION_PROBABILITY = 0.2
+MUTATION_SIGMA = 0.2  # standard deviation of the Gaussian noise added to a gene
+MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
+TOURNAMENT_SIZE = 3
 BENCHMARK_EVERY = 25  # generations
 BENCHMARK_GAMES = 200  # per opponent, per side
 
@@ -28,12 +32,33 @@ GAME_OVER = {
     MoveResult.INVALID_MOVE,
 }
 
-net_sample: Module = YourNetwork().float()
+net_sample = YourNetwork()
 
 # Shapes of the network's weights and biases, in the order a genome stores them.
 PARAM_SHAPES = [tuple(p.shape) for p in net_sample.parameters()]
 
 Params = list[np.ndarray]
+
+
+if TYPE_CHECKING:
+    # DEAP's creator builds these classes while the program runs, so type checkers
+    # can't see them; this describes them. (Saved populations store how to rebuild
+    # the creator classes, so they must stay creator classes at runtime.)
+    class Individual(list[float]):
+        """A genome (the network's weights as a flat list of floats) and its fitness."""
+
+        fitness: base.Fitness
+
+        def __init__(self, genes: Iterable[float] = ()) -> None: ...
+
+else:
+    creator.create("FitnessMax", base.Fitness, weights=(1.0,))
+    creator.create("Individual", list, fitness=creator.FitnessMax)
+    Individual = creator.Individual
+
+
+def random_individual() -> Individual:
+    return Individual(random.uniform(-1, 1) for _ in range(net_sample.num_params()))
 
 
 def decode(vector: list[float]) -> Params:
@@ -74,7 +99,7 @@ def choose_column(params: Params, board: np.ndarray) -> int:
 def load_best(path: str = "population.pkl") -> Params:
     """The highest-fitness network from a population saved by a training run."""
     with open(path, "rb") as f:
-        population = pickle.load(f)
+        population: list[Individual] = pickle.load(f)
     return decode(max(population, key=lambda individual: individual.fitness.values[0]))
 
 
@@ -104,7 +129,7 @@ def evaluate(individual: Params, opponents: list[Params]) -> tuple[int]:
     return (score,)
 
 
-def evaluate_population(population: list) -> None:
+def evaluate_population(population: list[Individual]) -> None:
     """Score every individual against opponents drawn from this same population."""
     decoded = [decode(individual) for individual in population]
     for individual, params in zip(population, decoded):
@@ -169,7 +194,7 @@ def win_rate(network: Player, opponent: Player, network_first: bool) -> float:
     return wins / BENCHMARK_GAMES
 
 
-def print_benchmark(population: list) -> None:
+def print_benchmark(population: list[Individual]) -> None:
     best = max(population, key=lambda individual: individual.fitness.values[0])
     network = network_player(decode(best))
     results = []
@@ -180,40 +205,23 @@ def print_benchmark(population: list) -> None:
     print("  Best network wins  " + "  |  ".join(results))
 
 
-creator.create("FitnessMax", base.Fitness, weights=(1.0,))
-creator.create("Individual", list, fitness=creator.FitnessMax)
-
-toolbox = base.Toolbox()
-toolbox.register("attr_float", lambda: np.float32(random.uniform(-1, 1)))
-toolbox.register(
-    "individual",
-    tools.initRepeat,
-    creator.Individual,
-    toolbox.attr_float,
-    n=net_sample.num_params(),
-)
-toolbox.register("population", tools.initRepeat, list, toolbox.individual)
-toolbox.register("mate", tools.cxTwoPoint)
-toolbox.register("mutate", tools.mutGaussian, mu=0, sigma=0.2, indpb=0.1)
-toolbox.register("select", tools.selTournament, tournsize=3)
-
-
 def main() -> None:
-    population = toolbox.population(n=POPULATION_SIZE)
+    population = [random_individual() for _ in range(POPULATION_SIZE)]
     evaluate_population(population)
     print("Generation 0 (random networks)")
     print_benchmark(population)
 
     for generation in range(1, GENERATIONS + 1):
-        offspring = [toolbox.clone(ind) for ind in toolbox.select(population, len(population))]
+        winners = tools.selTournament(population, len(population), tournsize=TOURNAMENT_SIZE)
+        offspring: list[Individual] = [copy.deepcopy(ind) for ind in winners]
 
         for child1, child2 in zip(offspring[::2], offspring[1::2]):
             if random.random() < CROSSOVER_PROBABILITY:
-                toolbox.mate(child1, child2)
+                tools.cxTwoPoint(child1, child2)
 
         for mutant in offspring:
             if random.random() < MUTATION_PROBABILITY:
-                toolbox.mutate(mutant)
+                tools.mutGaussian(mutant, mu=0, sigma=MUTATION_SIGMA, indpb=MUTATION_GENE_PROBABILITY)
 
         # Fitness depends on who you play, so everyone is re-scored against the new generation.
         evaluate_population(offspring)

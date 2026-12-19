@@ -215,6 +215,7 @@ class App:
         if self.game.play(column) == MoveResult.INVALID_MOVE:
             self.flash("That column is full")
             return
+        assert self.game.last_move is not None  # set by the move just played
         row, _ = self.game.last_move
         self.falling = FallingPiece(player, row, column, y=HEADER / 2)
 
@@ -229,7 +230,7 @@ class App:
         target_x = cell_center(0, self.hover_column)[0]
         self.preview_x += (target_x - self.preview_x) * min(1.0, dt * 18)
 
-        if self.accepting_moves and self.ai_turn:
+        if self.ai is not None and self.accepting_moves and self.ai_turn:
             if self.ai_column is None:
                 self.ai_column = self.ai(self.game)
                 self.ai_moves_at = self.time + AI_DELAY
