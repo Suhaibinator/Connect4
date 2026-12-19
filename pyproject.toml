@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "deap>=1.4.4",
+    "numba>=0.68.1",
     "numpy>=2.5.5",
     "pygame-ce>=2.5.8",
     "torch>=2.16.0",

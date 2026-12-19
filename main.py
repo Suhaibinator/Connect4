@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from deap import base, creator
 
+import fast_eval
 from game import COLUMNS, PLAYER1, PLAYER2, ROWS, Game, MoveResult
 
 if TYPE_CHECKING:
@@ -45,6 +46,9 @@ LOSS_SURVIVAL_POINTS = 0.25  # a loss earns up to this, in proportion to how lon
 
 # Speed
 WORKERS = os.cpu_count() or 1  # processes that score networks in parallel; 1 = no extra processes
+# Score networks with fast_eval (compiled with Numba, many times faster) instead of
+# evaluate below. Both compute the same fitness; evaluate is the readable reference.
+COMPILED = True
 
 # Benchmark
 BENCHMARK_EVERY = 25  # generations
@@ -291,6 +295,8 @@ def score_network(generation_id: int, champion_count: int, index: int) -> float:
     peers = random.sample([row for row in range(POPULATION_SIZE) if row != index], PEER_OPPONENTS)
     champion_rows = range(_CHAMPION_ROWS, _CHAMPION_ROWS + champion_count)
     past = random.sample(champion_rows, min(CHAMPION_OPPONENTS, champion_count))
+    if COMPILED:
+        return _evaluate_compiled(index, peers + past)
     opponents = [_network(row, generation_id) for row in peers + past]
     return evaluate(_network(index, generation_id), opponents)
 
@@ -312,6 +318,31 @@ def score_networks(generation_id: int, champion_count: int, count: int) -> list[
         if row >= count:
             return scores
         scores.append((row, score_network(generation_id, champion_count, row)))
+
+
+# fast_eval's inputs that don't change: the hidden layer sizes, and the fixed opponents.
+_HIDDEN_SIZES = np.array([PARAM_SHAPES[0][0], PARAM_SHAPES[2][0]], dtype=np.int64)
+_FIXED_OPPONENTS = [fast_eval.RANDOM_PLAYER] * RANDOM_OPPONENT_PAIRS + [
+    fast_eval.BLOCKING_PLAYER
+] * BLOCKER_OPPONENT_PAIRS
+
+
+def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
+    """evaluate() for the network in table row `index` against the networks in
+    `opponent_rows` (and the fixed opponents), computed by fast_eval.
+    """
+    assert _table is not None
+    genomes = _table[[index] + opponent_rows]  # row 0 is the network being scored
+    opponents = np.array(list(range(1, len(opponent_rows) + 1)) + _FIXED_OPPONENTS, dtype=np.int64)
+    return fast_eval.evaluate_genome(
+        genomes,
+        _HIDDEN_SIZES,
+        opponents,
+        random.getrandbits(63),
+        WIN_POINTS,
+        DRAW_POINTS,
+        LOSS_SURVIVAL_POINTS,
+    )
 
 
 @contextmanager
