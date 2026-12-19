@@ -40,11 +40,23 @@ TOURNAMENT_SIZE = 3
 # By default only the blocker: in a sweep of setups, scoring networks against each
 # other (peers, champions) was what kept them from learning to beat the blocker, and
 # networks trained on the blocker alone still beat the random player about 93% of the time.
-PEER_OPPONENTS = 0  # networks from the same generation
-CHAMPION_OPPONENTS = 0  # past generations' best networks
-CHAMPIONS_KEPT = 50  # how many recent champions to draw from
+PEER_OPPONENTS = 0  # networks from the same generation, drawn for each network
+CHAMPION_OPPONENTS = 0  # networks from the hall of fame, the same ones for the whole generation
 RANDOM_OPPONENT_PAIRS = 0  # pairs of games against random_player
 BLOCKER_OPPONENT_PAIRS = 20  # pairs of games against blocking_player
+# If above 0, the blocker games shrink steadily to none over this many generations,
+# leaving the hall of fame (and any peers or random games) as the only opponents.
+BLOCKER_FADE_GENERATIONS = 0
+
+# Hall of fame: past generations' best networks, which CHAMPION_OPPONENTS are drawn from.
+HALL_OF_FAME_EVERY = 1  # add the generation's best network every this many generations
+HALL_OF_FAME_SIZE = 50  # once full, each new network replaces a random one
+
+# Competitive fitness sharing: points against an opponent that everyone plays (hall of
+# fame networks, fixed players) are divided by the population's average against it, so
+# beating an opponent few others beat is worth more. Keeps different strategies alive.
+FITNESS_SHARING = False
+SHARING_FLOOR = 0.05  # smallest average used, so an opponent nobody scores against doesn't dominate
 
 # Points per game; fitness is the average.
 WIN_POINTS = 1.0
@@ -242,29 +254,42 @@ def game_points(winner: int, me: int, num_moves: int) -> float:
     return LOSS_SURVIVAL_POINTS * num_moves / (ROWS * COLUMNS)
 
 
-def evaluate(network: Player, network_opponents: list[Player]) -> float:
-    """Average points per game, playing each opponent once as each player.
-
-    The fixed opponents are added to `network_opponents`, so fitness also rewards
-    play that works against opponents who don't share the population's habits.
+def opponent_points(network: Player, opponents: list[Player]) -> list[float]:
+    """For each opponent, the network's points from two games against it: one moving
+    first, one moving second.
     """
-    opponents = (
-        network_opponents
-        + [random_player] * RANDOM_OPPONENT_PAIRS
-        + [blocking_player] * BLOCKER_OPPONENT_PAIRS
-    )
-    points = 0.0
+    points = []
     for opponent in opponents:
         winner, moves = play_match(network, opponent)
-        points += game_points(winner, PLAYER1, moves)
+        first = game_points(winner, PLAYER1, moves)
         winner, moves = play_match(opponent, network)
-        points += game_points(winner, PLAYER2, moves)
-    return points / (2 * len(opponents))
+        points.append(first + game_points(winner, PLAYER2, moves))
+    return points
+
+
+def fixed_opponents(blocker_pairs: int = BLOCKER_OPPONENT_PAIRS) -> list[Player]:
+    return [random_player] * RANDOM_OPPONENT_PAIRS + [blocking_player] * blocker_pairs
+
+
+def evaluate(network: Player, network_opponents: list[Player], blocker_pairs: int = BLOCKER_OPPONENT_PAIRS) -> float:
+    """Average points per game, playing each opponent once as each player.
+
+    The fixed opponents (random and blocker games) are added to `network_opponents`.
+    """
+    opponents = network_opponents + fixed_opponents(blocker_pairs)
+    return sum(opponent_points(network, opponents)) / (2 * len(opponents))
+
+
+def blocker_pairs_at(generation: int) -> int:
+    """How many pairs of blocker games each network plays in `generation`."""
+    if BLOCKER_FADE_GENERATIONS <= 0:
+        return BLOCKER_OPPONENT_PAIRS
+    return round(BLOCKER_OPPONENT_PAIRS * max(0.0, 1 - generation / BLOCKER_FADE_GENERATIONS))
 
 
 # ---- Scoring a generation, in parallel ---------------------------------------------
 # The genomes live in one table: rows 0 to POPULATION_SIZE - 1 hold the population,
-# the rows after it hold the champions, and the last row holds the network being
+# the rows after it hold the hall of fame, and the last row holds the network being
 # benchmarked. With worker processes, the table is in shared memory, so each
 # generation's genomes are written once and every worker reads them without a copy.
 # Each worker takes the next unscored network from a shared counter until none are
@@ -272,7 +297,7 @@ def evaluate(network: Player, network_opponents: list[Player]) -> float:
 # they play, and keep them until the next generation.
 
 _CHAMPION_ROWS = POPULATION_SIZE  # first champion row
-_BENCHMARK_ROW = POPULATION_SIZE + CHAMPIONS_KEPT
+_BENCHMARK_ROW = POPULATION_SIZE + HALL_OF_FAME_SIZE
 _TABLE_ROWS = _BENCHMARK_ROW + 1
 _table: np.ndarray | None = None
 _generation_id = 0
@@ -297,39 +322,39 @@ def _network(row: int, generation_id: int) -> Player:
     return _networks[row]
 
 
-def score_network(generation_id: int, champion_count: int, index: int) -> float:
-    """Fitness of the network in table row `index`: against its own generation, past
-    champions and the fixed opponents.
+def score_network(generation_id: int, champion_rows: list[int], blocker_pairs: int, index: int) -> np.ndarray:
+    """The points of the network in table row `index` against each of its opponents (two
+    games each): PEER_OPPONENTS networks from its own generation, the hall of fame
+    networks in table rows `champion_rows`, then the random and blocker games.
     """
     peers = random.sample([row for row in range(POPULATION_SIZE) if row != index], PEER_OPPONENTS)
-    champion_rows = range(_CHAMPION_ROWS, _CHAMPION_ROWS + champion_count)
-    past = random.sample(champion_rows, min(CHAMPION_OPPONENTS, champion_count))
     if COMPILED:
-        return _evaluate_compiled(index, peers + past)
-    opponents = [_network(row, generation_id) for row in peers + past]
-    return evaluate(_network(index, generation_id), opponents)
+        return _evaluate_compiled(index, peers + champion_rows, blocker_pairs)
+    opponents = [_network(row, generation_id) for row in peers + champion_rows] + fixed_opponents(blocker_pairs)
+    return np.array(opponent_points(_network(index, generation_id), opponents))
 
 
 # fast_eval's inputs that don't change: the hidden layer sizes, and (by the number of
-# network opponents) the opponent codes.
+# network opponents and blocker pairs) the opponent codes.
 _HIDDEN_SIZES = np.array([PARAM_SHAPES[0][0], PARAM_SHAPES[2][0]], dtype=np.int64)
-_compiled_opponents: dict[int, np.ndarray] = {}
+_compiled_opponents: dict[tuple[int, int], np.ndarray] = {}
 
 
-def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
-    """evaluate() for the network in table row `index` against the networks in
-    `opponent_rows` (and the fixed opponents), computed by fast_eval.
+def _evaluate_compiled(index: int, opponent_rows: list[int], blocker_pairs: int) -> np.ndarray:
+    """score_network's points for the network in table row `index` against the networks
+    in `opponent_rows` (and the fixed opponents), computed by fast_eval.
     """
     import fast_eval  # imported when first needed: loading Numba takes a moment
 
     assert _table is not None
     genomes = _table[[index] + opponent_rows]  # row 0 is the network being scored
-    opponents = _compiled_opponents.get(len(opponent_rows))
+    key = (len(opponent_rows), blocker_pairs)
+    opponents = _compiled_opponents.get(key)
     if opponents is None:
-        fixed = [fast_eval.RANDOM_PLAYER] * RANDOM_OPPONENT_PAIRS + [fast_eval.BLOCKING_PLAYER] * BLOCKER_OPPONENT_PAIRS
+        fixed = [fast_eval.RANDOM_PLAYER] * RANDOM_OPPONENT_PAIRS + [fast_eval.BLOCKING_PLAYER] * blocker_pairs
         opponents = np.array(list(range(1, len(opponent_rows) + 1)) + fixed, dtype=np.int64)
-        _compiled_opponents[len(opponent_rows)] = opponents
-    return fast_eval.evaluate_genome(
+        _compiled_opponents[key] = opponents
+    return fast_eval.opponent_points(
         genomes,
         _HIDDEN_SIZES,
         opponents,
@@ -360,11 +385,13 @@ def take(count: int) -> Iterator[int]:
         yield item
 
 
-def score_networks(generation_id: int, champion_count: int, count: int) -> list[tuple[int, float]]:
+def score_networks(
+    generation_id: int, champion_rows: list[int], blocker_pairs: int, count: int
+) -> list[tuple[int, np.ndarray]]:
     """Worker task: score networks in table rows 0 to count - 1, those this worker
-    takes. Returns (row, fitness) pairs.
+    takes. Returns (row, points per opponent) pairs.
     """
-    return [(row, score_network(generation_id, champion_count, row)) for row in take(count)]
+    return [(row, score_network(generation_id, champion_rows, blocker_pairs, row)) for row in take(count)]
 
 
 def _worker_main(connection: Connection, table_name: str, next_item: "Synchronized[int]", number: int) -> None:
@@ -376,7 +403,7 @@ def _worker_main(connection: Connection, table_name: str, next_item: "Synchroniz
     _next_item = next_item
     _worker_number = number
     if COMPILED:  # load the compiled code now, so the first generation doesn't wait for it
-        _evaluate_compiled(0, [1])
+        _evaluate_compiled(0, [1], 1)
     connection.send("ready")
     while True:
         try:
@@ -539,38 +566,50 @@ def _writable_table(pool: Workers | None) -> np.ndarray:
 
 
 def score_genomes(genomes: np.ndarray, champions: list[np.ndarray], pool: Workers | None = None) -> np.ndarray:
-    """The fitness of each row of `genomes` (one genome per row), splitting the work
-    across `pool` if given.
+    """The fitness of each row of `genomes` (one genome per row), with `champions` as the
+    hall of fame, splitting the work across `pool` if given.
     """
-    return start_scoring(genomes, champions, pool)()
+    table = _writable_table(pool)
+    if champions:
+        table[_CHAMPION_ROWS : _CHAMPION_ROWS + len(champions)] = champions
+    return start_scoring(genomes, pool, len(champions), BLOCKER_OPPONENT_PAIRS)()
 
 
 def start_scoring(
-    genomes: np.ndarray, champions: list[np.ndarray], pool: Workers | None = None
+    genomes: np.ndarray, pool: Workers | None, hall_of_fame_count: int, blocker_pairs: int
 ) -> Callable[[], np.ndarray]:
-    """score_genomes in two steps: this starts scoring and returns a function that waits
-    for the fitness. With workers, this process is free in between.
+    """Start scoring `genomes` against CHAMPION_OPPONENTS networks drawn from the first
+    `hall_of_fame_count` hall of fame rows (the same ones for every network) and the
+    other opponents. Returns a function that waits for the fitness. With workers, this
+    process is free in between.
     """
     global _generation_id
     table = _writable_table(pool)
     table[: len(genomes)] = genomes
-    if champions:
-        table[_CHAMPION_ROWS : _CHAMPION_ROWS + len(champions)] = champions
     _generation_id += 1
+    drawn = random.sample(range(hall_of_fame_count), min(CHAMPION_OPPONENTS, hall_of_fame_count))
+    args = (_generation_id, [_CHAMPION_ROWS + row for row in drawn], blocker_pairs)
+    if PEER_OPPONENTS + len(drawn) + RANDOM_OPPONENT_PAIRS + blocker_pairs == 0:
+        raise ValueError("no opponents to score against: set CHAMPION_OPPONENTS, PEER_OPPONENTS or the fixed opponents")
     # While the workers start, compiled scoring is quick enough to do here (rather than wait).
     if pool is None or (COMPILED and not pool.ready()):
-        scores = np.array([score_network(_generation_id, len(champions), row) for row in range(len(genomes))])
-        return lambda: scores
-    pool.start(score_networks, _generation_id, len(champions), len(genomes))
+        results = [(row, score_network(*args, row)) for row in range(len(genomes))]
+        return lambda: fitness_from(results, len(genomes))
+    pool.start(score_networks, *args, len(genomes))
+    return lambda: fitness_from([result for part in pool.finish() for result in part], len(genomes))
 
-    def finish() -> np.ndarray:
-        scores = np.empty(len(genomes))
-        for part in pool.finish():
-            for row, score in part:
-                scores[row] = score
-        return scores
 
-    return finish
+def fitness_from(results: list[tuple[int, np.ndarray]], count: int) -> np.ndarray:
+    """Fitness from (row, points per opponent) pairs: the average points per game, with
+    FITNESS_SHARING applied to the opponents every network plays (all but the peers).
+    """
+    points = np.empty((count, len(results[0][1])))
+    for row, row_points in results:
+        points[row] = row_points
+    if FITNESS_SHARING:
+        shared = points[:, PEER_OPPONENTS:]
+        shared /= np.maximum(shared.mean(axis=0), SHARING_FLOOR)
+    return points.sum(axis=1) / (2 * points.shape[1])
 
 
 def evaluate_population(
@@ -630,6 +669,52 @@ def _compiled_win_count(genome: np.ndarray, name: str, network_first: bool, game
     return fast_eval.win_count(genome, _HIDDEN_SIZES, code, network_first, games, random.getrandbits(63))
 
 
+# Tactics: how often a network takes a win it has, and blocks the opponent's only
+# winning move when it has no win of its own. These are only measured, never rewarded:
+# they show whether such play emerges from playing for wins.
+TACTICS_POSITIONS = 2000  # of each kind
+_tactics: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+
+def tactics_positions() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Positions from random games (the same ones every time): the network's inputs, the
+    full columns, the right columns, and whether each position is a win (else a block).
+    """
+    global _tactics
+    if _tactics is None:
+        rng = random.Random(4)
+        boards, full, right, is_win = [], [], [], []
+        wins = blocks = 0
+        while wins < TACTICS_POSITIONS or blocks < TACTICS_POSITIONS:
+            game = Game()
+            while not game.is_over:
+                me = game.current_player
+                mine = game.winning_moves(me)
+                theirs = game.winning_moves(PLAYER2 if me == PLAYER1 else PLAYER1)
+                answer = mine if mine else theirs if len(theirs) == 1 else []
+                if answer and (wins if mine else blocks) < TACTICS_POSITIONS:
+                    boards.append(encode(game))
+                    full.append([height == ROWS for height in game.column_heights])
+                    right.append([column in answer for column in range(COLUMNS)])
+                    is_win.append(bool(mine))
+                    wins, blocks = wins + bool(mine), blocks + (not mine)
+                game.play(rng.choice(game.valid_moves()))
+        _tactics = np.array(boards), np.array(full), np.array(right), np.array(is_win)
+    return _tactics
+
+
+def tactics(genome: list[float] | np.ndarray) -> tuple[float, float]:
+    """How often the network takes a win it has, and blocks a single winning move of the opponent's."""
+    boards, full, right, is_win = tactics_positions()
+    w1, b1, w2, b2, w3, b3 = decode(genome)
+    hidden = np.tanh(boards @ w1.T + b1)
+    hidden = np.tanh(hidden @ w2.T + b2)
+    scores = hidden @ w3.T + b3
+    scores[full] = -np.inf
+    correct = right[np.arange(len(scores)), np.argmax(scores, axis=1)]
+    return float(correct[is_win].mean()), float(correct[~is_win].mean())
+
+
 def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> str:
     """The benchmark line for one network (BENCHMARK_GAMES per opponent and side).
 
@@ -654,6 +739,8 @@ def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> 
         wins = [sum(count for (name, first, _), count in zip(parts, part_wins) if (name, first) == m) for m in matchups]
     rates = iter(count / BENCHMARK_GAMES for count in wins)
     results = [f"vs {name}: {next(rates):4.0%} first, {next(rates):4.0%} second" for name in BENCHMARK_OPPONENTS]
+    takes, blocks = tactics(genome)
+    results.append(f"takes wins {takes:4.0%}, blocks {blocks:4.0%}")
     return "  Best network wins  " + "  |  ".join(results)
 
 
@@ -744,19 +831,22 @@ def main() -> None:
 
 def evolve(pool: Workers | None) -> None:
     genomes = random_genomes(POPULATION_SIZE)
-    champions: list[np.ndarray] = []  # each generation's best genome, most recent last
-    fitness = score_genomes(genomes, champions, pool)
+    table = _writable_table(pool)
+    hall_of_fame = 0  # rows of the hall of fame filled so far
+    fitness = start_scoring(genomes, pool, hall_of_fame, blocker_pairs_at(0))()
     variation = draw_variation()
     print("Generation 0 (random networks)")
     print(benchmark(genomes[np.argmax(fitness)], pool))
 
     for generation in range(1, GENERATIONS + 1):
-        champions.append(genomes[np.argmax(fitness)].astype(np.float32))
-        del champions[:-CHAMPIONS_KEPT]
+        if (generation - 1) % HALL_OF_FAME_EVERY == 0:
+            row = hall_of_fame if hall_of_fame < HALL_OF_FAME_SIZE else random.randrange(HALL_OF_FAME_SIZE)
+            table[_CHAMPION_ROWS + row] = genomes[np.argmax(fitness)]
+            hall_of_fame = max(hall_of_fame, row + 1)
 
         # Opponents change every generation, so everyone (elites included) is re-scored.
         genomes = next_generation(genomes, fitness, variation)
-        scores = start_scoring(genomes, champions, pool)
+        scores = start_scoring(genomes, pool, hall_of_fame, blocker_pairs_at(generation))
         variation = draw_variation()  # for the next generation, while the workers score this one
         fitness = scores()
 

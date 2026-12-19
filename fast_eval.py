@@ -1,6 +1,6 @@
 """The fitness of one network, compiled with Numba: a faster copy of main.evaluate.
 
-It plays the same 60 games as main.evaluate (each opponent once from each side) with
+It plays the same games as main.evaluate (each opponent once from each side) with
 the same rules, network, opponents and scoring, but as machine code instead of
 Python. main.py uses it when COMPILED is True; the Python version stays the
 reference, and any change to the rules, network or fitness must be made in both.
@@ -178,7 +178,7 @@ def _game_points(
 
 
 @njit(cache=True)
-def evaluate_genome(
+def opponent_points(
     genomes: np.ndarray,
     sizes: np.ndarray,
     opponents: np.ndarray,
@@ -186,9 +186,9 @@ def evaluate_genome(
     win_points: float,
     draw_points: float,
     loss_survival_points: float,
-) -> float:
-    """main.evaluate for the network genomes[0]: average points per game, playing each
-    opponent once as each player.
+) -> np.ndarray:
+    """main.opponent_points for the network genomes[0]: for each opponent, the points
+    from two games against it, one moving first and one moving second.
 
     genomes: float32 table of genomes, one per row. sizes: the two hidden layer sizes.
     opponents: a player code per opponent: k (>= 1) for the network genomes[k],
@@ -200,13 +200,29 @@ def evaluate_genome(
     first_layers = np.empty((3, sizes[0]), dtype=np.float32)
     h1 = np.empty(sizes[0], dtype=np.float32)
     h2 = np.empty(sizes[1], dtype=np.float32)
-    points = 0.0
-    for opponent in opponents:
+    points = np.zeros(len(opponents))
+    for i in range(len(opponents)):
+        opponent = opponents[i]
         winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2)
-        points += _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
+        first = _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
         winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2)
-        points += _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
-    return points / (2 * len(opponents))
+        points[i] = first + _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
+    return points
+
+
+@njit(cache=True)
+def evaluate_genome(
+    genomes: np.ndarray,
+    sizes: np.ndarray,
+    opponents: np.ndarray,
+    seed: int,
+    win_points: float,
+    draw_points: float,
+    loss_survival_points: float,
+) -> float:
+    """main.evaluate for the network genomes[0]: average points per game (see opponent_points)."""
+    points = opponent_points(genomes, sizes, opponents, seed, win_points, draw_points, loss_survival_points)
+    return points.sum() / (2 * len(opponents))
 
 
 @njit(cache=True)
