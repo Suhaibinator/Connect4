@@ -46,7 +46,7 @@ uv run play.py --ai-first    # the AI plays yellow and moves first
 uv run main.py
 ```
 
-This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel, one worker process per CPU core (set `WORKERS` to change that). A full run takes about 1.5 minutes on a 16-core Mac. The settings are constants at the top of `main.py`.
+This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel, one worker process per CPU core (set `WORKERS` to change that). A full run takes under a minute on a 16-core Mac. The settings are constants at the top of `main.py`.
 
 - **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs). During training the network runs in numpy, which is much faster than PyTorch for a network this small. `genotype_to_phenotype()` turns a genome back into a PyTorch network.
 - **Input:** the board as seen by the player to move: +1 for its own chips, −1 for the opponent's, 0 for empty. So the same network can play either side.

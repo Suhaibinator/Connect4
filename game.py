@@ -15,6 +15,23 @@ PLAYER2 = 2
 # (row step, column step) for horizontal, vertical and both diagonals.
 _DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
 
+# Each player's chips are also kept as the bits of one integer ("bitboard"), which
+# makes checking for four in a row a handful of bit operations. Bit
+# column * _COLUMN_BITS + height is the cell `height` chips up from the bottom of
+# `column`. Each column has one spare bit on top, so lines can't wrap into the next column.
+_COLUMN_BITS = ROWS + 1
+# Bit distance between neighbouring cells: up a column, along a row, and both diagonals.
+_SHIFTS = (1, _COLUMN_BITS, _COLUMN_BITS - 1, _COLUMN_BITS + 1)
+
+
+def _has_four(bits: int) -> bool:
+    """Whether a bitboard contains four in a row in any direction."""
+    for shift in _SHIFTS:
+        pairs = bits & (bits >> shift)  # cells whose neighbour is also set
+        if pairs & (pairs >> 2 * shift):  # two such pairs back to back = four in a row
+            return True
+    return False
+
 
 class MoveResult(Enum):
     MOVE_MADE = 1
@@ -35,6 +52,7 @@ class Game:
         self.result: MoveResult | None = None  # set once the game has ended
         self.winning_cells: list[tuple[int, int]] = []
         self.last_move: tuple[int, int] | None = None
+        self._bits = [0, 0, 0]  # bitboard per player, indexed by PLAYER1 / PLAYER2
 
     @property
     def num_moves(self) -> int:
@@ -58,12 +76,17 @@ class Game:
         """Whether `player` dropping a chip in `column` would complete a line of four."""
         if not self.is_valid_move(column):
             return False
-        row = ROWS - 1 - self.column_heights[column]
-        self.board[row, column] = player
-        try:
-            return bool(self._winning_line(row, column))
-        finally:
-            self.board[row, column] = EMPTY
+        cell = 1 << (column * _COLUMN_BITS + self.column_heights[column])
+        return _has_four(self._bits[player] | cell)
+
+    def winning_moves(self, player: int) -> list[int]:
+        """The columns where `player` dropping a chip would complete a line of four."""
+        bits, heights = self._bits[player], self.column_heights
+        return [
+            column
+            for column in range(COLUMNS)
+            if heights[column] < ROWS and _has_four(bits | 1 << (column * _COLUMN_BITS + heights[column]))
+        ]
 
     def vectorize_board(self) -> np.ndarray:
         """The board as 42 floats, row by row from the top: 0 empty, 1 player 1, 2 player 2."""
@@ -82,8 +105,10 @@ class Game:
             return MoveResult.INVALID_MOVE
 
         player = self.current_player
-        row = ROWS - 1 - self.column_heights[column]
+        height = self.column_heights[column]
+        row = ROWS - 1 - height
         self.board[row, column] = player
+        self._bits[player] |= 1 << (column * _COLUMN_BITS + height)
         self.column_heights[column] += 1
         if player == PLAYER1:
             self.player1_moves += 1
@@ -91,9 +116,8 @@ class Game:
             self.player2_moves += 1
         self.last_move = (row, column)
 
-        line = self._winning_line(row, column)
-        if line:
-            self.winning_cells = line
+        if _has_four(self._bits[player]):
+            self.winning_cells = self._winning_line(row, column)
             self.result = MoveResult.PLAYER1_WON if player == PLAYER1 else MoveResult.PLAYER2_WON
         elif self.num_moves == ROWS * COLUMNS:
             self.result = MoveResult.DRAW

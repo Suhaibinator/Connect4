@@ -5,8 +5,10 @@ import multiprocessing
 import os
 import pickle
 import random
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from multiprocessing.pool import Pool
+from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -82,6 +84,28 @@ def fitness_of(individual: Individual) -> float:
 
 def best_of(population: list[Individual]) -> Individual:
     return max(population, key=fitness_of)
+
+
+def clone(individual: Individual) -> Individual:
+    """A copy of an individual (much faster than copy.deepcopy for a list of floats)."""
+    child = Individual(individual)
+    if individual.fitness.valid:
+        child.fitness.values = individual.fitness.values
+    return child
+
+
+_mutation_rng = np.random.default_rng()
+
+
+def mutate(individual: Individual) -> None:
+    """Add Gaussian noise to each gene with probability MUTATION_GENE_PROBABILITY.
+
+    Same as DEAP's mutGaussian, but done with numpy instead of a Python loop over every gene.
+    """
+    genes = np.asarray(individual, dtype=np.float64)
+    changed = _mutation_rng.random(genes.size) < MUTATION_GENE_PROBABILITY
+    genes[changed] += _mutation_rng.normal(0.0, MUTATION_SIGMA, int(changed.sum()))
+    individual[:] = genes.tolist()
 
 
 # ---- The network -------------------------------------------------------------
@@ -168,12 +192,11 @@ def blocking_player(game: Game) -> int:
     """Win if possible, otherwise block the opponent's winning move, otherwise play randomly."""
     me = game.current_player
     opponent = PLAYER2 if me == PLAYER1 else PLAYER1
-    moves = game.valid_moves()
     for player in (me, opponent):
-        for column in moves:
-            if game.would_win(column, player):
-                return column
-    return random.choice(moves)
+        columns = game.winning_moves(player)
+        if columns:
+            return columns[0]
+    return random.choice(game.valid_moves())
 
 
 # ---- Games and fitness -----------------------------------------------------------
@@ -227,36 +250,103 @@ def evaluate(network: Player, network_opponents: list[Player]) -> float:
     return points / (2 * len(opponents))
 
 
-def score_networks(genomes: np.ndarray, champion_genomes: np.ndarray, indices: range) -> list[float]:
-    """Fitness of the networks at `indices`, each against its own generation, past champions
-    and the fixed opponents. Runs in a worker process, so it takes plain arrays.
+# ---- Scoring a generation, in parallel ---------------------------------------------
+# The genomes live in one table: rows 0 to POPULATION_SIZE - 1 hold the population,
+# the rows after it hold the champions. With worker processes, the table is in shared
+# memory, so each generation's genomes are written once and every worker reads them
+# without a copy. Each task scores one network; workers build only the networks they
+# play, and keep them until the next generation.
+
+_TABLE_ROWS = POPULATION_SIZE + CHAMPIONS_KEPT
+_table: np.ndarray | None = None
+_shared_memory: SharedMemory | None = None  # kept so the table's buffer stays open
+_generation_id = 0
+_networks: dict[int, Player] = {}  # this process's built networks, by table row
+_networks_generation = -1
+
+
+def _table_shape() -> tuple[int, int]:
+    return (_TABLE_ROWS, net_sample.num_params())
+
+
+def _attach_table(name: str) -> None:
+    """Worker start-up: open the shared genome table created by the main process."""
+    global _shared_memory, _table
+    _shared_memory = SharedMemory(name=name, track=False)
+    _table = np.ndarray(_table_shape(), dtype=np.float32, buffer=_shared_memory.buf)
+
+
+def _network(row: int, generation_id: int) -> Player:
+    global _networks_generation
+    if generation_id != _networks_generation:
+        _networks.clear()
+        _networks_generation = generation_id
+    if row not in _networks:
+        assert _table is not None
+        _networks[row] = network_player(decode(_table[row].copy()))
+    return _networks[row]
+
+
+def score_network(generation_id: int, champion_count: int, index: int) -> float:
+    """Fitness of the network in table row `index`: against its own generation, past
+    champions and the fixed opponents.
     """
-    networks = [network_player(decode(genome)) for genome in genomes]
-    champions = [network_player(decode(genome)) for genome in champion_genomes]
-    scores = []
-    for i in indices:
-        peers = random.sample(networks[:i] + networks[i + 1 :], PEER_OPPONENTS)
-        past = random.sample(champions, min(CHAMPION_OPPONENTS, len(champions)))
-        scores.append(evaluate(networks[i], peers + past))
-    return scores
+    peers = random.sample([row for row in range(POPULATION_SIZE) if row != index], PEER_OPPONENTS)
+    champion_rows = range(POPULATION_SIZE, POPULATION_SIZE + champion_count)
+    past = random.sample(champion_rows, min(CHAMPION_OPPONENTS, champion_count))
+    opponents = [_network(row, generation_id) for row in peers + past]
+    return evaluate(_network(index, generation_id), opponents)
+
+
+@contextmanager
+def worker_pool() -> Iterator[Pool | None]:
+    """WORKERS processes for evaluate_population, sharing the genome table with this one.
+
+    Yields None (score in this process) when WORKERS is 1.
+    """
+    global _table, _shared_memory
+    if WORKERS == 1:
+        yield None
+        return
+    rows, genes = _table_shape()
+    shared = SharedMemory(create=True, size=rows * genes * np.dtype(np.float32).itemsize)
+    try:
+        _shared_memory = shared
+        _table = np.ndarray((rows, genes), dtype=np.float32, buffer=shared.buf)
+        # "spawn" starts clean processes (forking a process that has loaded PyTorch is
+        # unreliable on macOS). They're started once and reused every generation.
+        context = multiprocessing.get_context("spawn")
+        with context.Pool(WORKERS, initializer=_attach_table, initargs=(shared.name,)) as pool:
+            yield pool
+    finally:
+        _table = None  # release the buffer before closing it
+        _shared_memory = None
+        shared.close()
+        shared.unlink()
 
 
 def evaluate_population(
     population: list[Individual], champions: list[np.ndarray], pool: Pool | None = None
 ) -> None:
-    """Set every individual's fitness, splitting the work across `pool` if given."""
-    genomes = np.array(population, dtype=np.float32)
-    champion_genomes = np.array(champions, dtype=np.float32).reshape(-1, genomes.shape[1])
+    """Set every individual's fitness, splitting the work across `pool` if given.
+
+    `pool` must come from worker_pool(), which shares the genome table with the workers.
+    """
+    global _table, _generation_id
+    if pool is not None and _shared_memory is None:
+        raise ValueError("evaluate_population needs a pool from worker_pool()")
+    if _table is None:  # no shared table (no workers): use a private one
+        _table = np.zeros(_table_shape(), dtype=np.float32)
+    _table[: len(population)] = population
+    if champions:
+        _table[POPULATION_SIZE : POPULATION_SIZE + len(champions)] = champions
+    _generation_id += 1
+    tasks = [(_generation_id, len(champions), index) for index in range(len(population))]
     if pool is None:
-        scores = score_networks(genomes, champion_genomes, range(len(population)))
+        scores = [score_network(*task) for task in tasks]
     else:
-        # Interleaved slices (0, 16, 32, ... / 1, 17, 33, ...) give every worker a similar load.
-        slices = [range(start, len(population), WORKERS) for start in range(WORKERS)]
-        parts = pool.starmap(score_networks, [(genomes, champion_genomes, s) for s in slices])
-        scores = [0.0] * len(population)
-        for indices, part in zip(slices, parts):
-            for i, score in zip(indices, part):
-                scores[i] = score
+        # One network per task, so faster cores simply take more of them.
+        scores = pool.starmap(score_network, tasks, chunksize=1)
     for individual, score in zip(population, scores):
         individual.fitness.values = (score,)
 
@@ -291,13 +381,8 @@ def print_benchmark(population: list[Individual]) -> None:
 
 
 def main() -> None:
-    if WORKERS > 1:
-        # "spawn" starts clean processes (forking a process that has loaded PyTorch is
-        # unreliable on macOS). They're started once and reused every generation.
-        with multiprocessing.get_context("spawn").Pool(WORKERS) as pool:
-            evolve(pool)
-    else:
-        evolve(None)
+    with worker_pool() as pool:
+        evolve(pool)
 
 
 def evolve(pool: Pool | None) -> None:
@@ -311,9 +396,9 @@ def evolve(pool: Pool | None) -> None:
         champions.append(np.array(best_of(population), dtype=np.float32))
         del champions[:-CHAMPIONS_KEPT]
 
-        elites = [copy.deepcopy(ind) for ind in tools.selBest(population, ELITE_COUNT)]
+        elites = [clone(ind) for ind in tools.selBest(population, ELITE_COUNT)]
         winners = tools.selTournament(population, POPULATION_SIZE - ELITE_COUNT, tournsize=TOURNAMENT_SIZE)
-        offspring: list[Individual] = [copy.deepcopy(ind) for ind in winners]
+        offspring = [clone(ind) for ind in winners]
 
         for child1, child2 in zip(offspring[::2], offspring[1::2]):
             if random.random() < CROSSOVER_PROBABILITY:
@@ -321,7 +406,7 @@ def evolve(pool: Pool | None) -> None:
 
         for mutant in offspring:
             if random.random() < MUTATION_PROBABILITY:
-                tools.mutGaussian(mutant, mu=0, sigma=MUTATION_SIGMA, indpb=MUTATION_GENE_PROBABILITY)
+                mutate(mutant)
 
         # Opponents change every generation, so everyone (elites included) is re-scored.
         population = elites + offspring
