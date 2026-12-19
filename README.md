@@ -51,17 +51,16 @@ This evolves a population of 100 neural networks for 1000 generations with [DEAP
 - **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs, `LAYER_SIZES` in `main.py`). During training the network runs in numpy or Numba, which is much faster than PyTorch for a network this small, so training doesn't load PyTorch at all. `genotype_to_phenotype()` turns a genome back into a PyTorch network. During training the population is a numpy matrix, one genome per row, and the genetic operators below work on all of it at once.
 - **Input:** the board as seen by the player to move: +1 for its own chips, −1 for the opponent's, 0 for empty. So the same network can play either side.
 - **Move:** the network scores each column and plays the highest-scoring column that has room.
-- **Fitness:** the average points per game: 1 for a win, 0.5 for a draw, and for a loss up to 0.25, in proportion to how long the game lasted. Each network plays every opponent once from each side:
-  - 10 networks from its own generation;
-  - 5 of the 50 most recent generations' best networks (champions), so old tricks can't come back unnoticed;
-  - the **random** and **blocker** players described below (5 and 10 pairs of games), which don't share the population's habits.
+- **Fitness:** the average points per game: 1 for a win, 0.5 for a draw, and for a loss up to 0.25, in proportion to how long the game lasted. Each network plays the **random** and **blocker** players described below, 5 and 20 pairs of games, once from each side of each pair (50 games).
 
-  Every network is re-scored each generation, because its opponents change.
+  `PEER_OPPONENTS` and `CHAMPION_OPPONENTS` can add networks from its own generation and recent generations' best networks (champions). They're off by default: in a sweep of setups, networks scored against each other learned habits that beat the population but not the blocker (3% wins against it after 1000 generations, against 45% with fixed opponents only).
+
+  Every network is re-scored each generation, because the random games differ.
 - **Evolution:** the 5 best networks are copied into the next generation unchanged (elitism). The rest are picked by tournament selection (size 3), then two-point crossover (50%) and Gaussian mutation (20%) are applied.
 
 ### Is it improving?
 
-Fitness partly depends on opponents from the population, which change every generation, so it isn't a steady measure. To measure real progress, the best network also plays 200 games on each side against only the two fixed opponents, at the start and every 25 generations:
+Fitness comes from a few dozen random games (and, if enabled, opponents from the population), so it's a noisy measure. To measure real progress, the best network also plays 200 games on each side against only the two fixed opponents, at the start and every 25 generations:
 
 - **random:** picks a random column with room.
 - **blocker:** takes a winning move if it has one, otherwise blocks its opponent's winning move, otherwise plays randomly.

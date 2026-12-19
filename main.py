@@ -37,11 +37,13 @@ MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
 TOURNAMENT_SIZE = 3
 
 # Fitness: each network plays every opponent below once from each side.
-PEER_OPPONENTS = 10  # networks from the same generation
-CHAMPION_OPPONENTS = 5  # past generations' best networks
+# By default only the fixed opponents: in a sweep of setups, scoring networks against
+# each other (peers, champions) was what kept them from learning to beat the blocker.
+PEER_OPPONENTS = 0  # networks from the same generation
+CHAMPION_OPPONENTS = 0  # past generations' best networks
 CHAMPIONS_KEPT = 50  # how many recent champions to draw from
 RANDOM_OPPONENT_PAIRS = 5  # pairs of games against random_player
-BLOCKER_OPPONENT_PAIRS = 10  # pairs of games against blocking_player
+BLOCKER_OPPONENT_PAIRS = 20  # pairs of games against blocking_player
 
 # Points per game; fitness is the average.
 WIN_POINTS = 1.0
