@@ -201,3 +201,24 @@ def evaluate_genome(
         winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers)
         points += _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
     return points / (2 * len(opponents))
+
+
+@njit(cache=True)
+def win_count(genome: np.ndarray, sizes: np.ndarray, opponent: int, network_first: bool, games: int, seed: int) -> int:
+    """main.win_count: how many of `games` games the network `genome` wins against the
+    fixed opponent with code `opponent`, always moving first or always second.
+    """
+    np.random.seed(seed)
+    genomes = genome.reshape(1, -1)
+    bits = np.zeros(3, dtype=np.int64)
+    heights = np.zeros(COLUMNS, dtype=np.int64)
+    first_layers = np.empty((3, sizes[0]), dtype=np.float32)
+    wins = 0
+    for _ in range(games):
+        if network_first:
+            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers)
+            wins += winner == 1
+        else:
+            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers)
+            wins += winner == 2
+    return wins

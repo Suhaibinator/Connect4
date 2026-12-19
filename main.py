@@ -1,20 +1,24 @@
 """Evolve neural networks that play Connect 4, using a genetic algorithm (DEAP)."""
 
+import ctypes
 import multiprocessing
 import os
 import pickle
 import random
+import signal
+import sys
+import traceback
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from math import prod
-from multiprocessing.pool import Pool
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
 from multiprocessing.shared_memory import SharedMemory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 from deap import base, creator
 
-import fast_eval
 from game import COLUMNS, PLAYER1, PLAYER2, ROWS, Game, MoveResult
 
 if TYPE_CHECKING:
@@ -45,10 +49,28 @@ DRAW_POINTS = 0.5
 LOSS_SURVIVAL_POINTS = 0.25  # a loss earns up to this, in proportion to how long the game lasted
 
 # Speed
-WORKERS = os.cpu_count() or 1  # processes that score networks in parallel; 1 = no extra processes
 # Score networks with fast_eval (compiled with Numba, many times faster) instead of
 # evaluate below. Both compute the same fitness; evaluate is the readable reference.
 COMPILED = True
+
+
+def performance_cores() -> int:
+    """The CPU cores to score on. On Apple silicon, only the performance cores: a compiled
+    network is scored in about 0.1 ms, so a generation is over in a millisecond or two
+    and waits for its slowest network, which an efficiency core makes later, not sooner.
+    """
+    count = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(count))
+    if sys.platform == "darwin":
+        name = b"hw.perflevel0.physicalcpu"
+        if ctypes.CDLL(None).sysctlbyname(name, ctypes.byref(count), ctypes.byref(size), None, 0) != 0:
+            count.value = 0
+    return count.value or os.cpu_count() or 1
+
+
+# Processes that score networks in parallel; 1 = no extra processes. Uncompiled games
+# are slow enough that the efficiency cores help too.
+WORKERS = performance_cores() if COMPILED else os.cpu_count() or 1
 
 # Benchmark
 BENCHMARK_EVERY = 25  # generations
@@ -257,24 +279,15 @@ _CHAMPION_ROWS = POPULATION_SIZE  # first champion row
 _BENCHMARK_ROW = POPULATION_SIZE + CHAMPIONS_KEPT
 _TABLE_ROWS = _BENCHMARK_ROW + 1
 _table: np.ndarray | None = None
-_shared_memory: SharedMemory | None = None  # kept so the table's buffer stays open
-_next_row: "Synchronized[int] | None" = None  # shared counter: the next row to score
-_pool_size = 0
 _generation_id = 0
 _networks: dict[int, Player] = {}  # this process's built networks, by table row
 _networks_generation = -1
+_next_item: "Synchronized[int] | None" = None  # in a worker: the counter take() shares out work with
+_worker_number = 0  # in a worker: which one it is (0 to WORKERS - 1)
 
 
 def _table_shape() -> tuple[int, int]:
     return (_TABLE_ROWS, NUM_PARAMS)
-
-
-def _attach_table(name: str, next_row: "Synchronized[int] | None" = None) -> None:
-    """Worker start-up: open the shared genome table created by the main process."""
-    global _shared_memory, _table, _next_row
-    _next_row = next_row
-    _shared_memory = SharedMemory(name=name, track=False)
-    _table = np.ndarray(_table_shape(), dtype=np.float32, buffer=_shared_memory.buf)
 
 
 def _network(row: int, generation_id: int) -> Player:
@@ -301,39 +314,25 @@ def score_network(generation_id: int, champion_count: int, index: int) -> float:
     return evaluate(_network(index, generation_id), opponents)
 
 
-def score_networks(generation_id: int, champion_count: int, count: int) -> list[tuple[int, float]]:
-    """Worker task: score networks, taking the next row from the shared counter, until
-    rows 0 to count - 1 are all taken. Returns (row, fitness) pairs.
-
-    One of these runs on each worker per generation. Taking rows one at a time keeps
-    every core busy until the end, with far less overhead than a pool task per network.
-    """
-    assert _next_row is not None
-    scores = []
-    lock = _next_row.get_lock()
-    while True:
-        with lock:
-            row = _next_row.value
-            _next_row.value = row + 1
-        if row >= count:
-            return scores
-        scores.append((row, score_network(generation_id, champion_count, row)))
-
-
-# fast_eval's inputs that don't change: the hidden layer sizes, and the fixed opponents.
+# fast_eval's inputs that don't change: the hidden layer sizes, and (by the number of
+# network opponents) the opponent codes.
 _HIDDEN_SIZES = np.array([PARAM_SHAPES[0][0], PARAM_SHAPES[2][0]], dtype=np.int64)
-_FIXED_OPPONENTS = [fast_eval.RANDOM_PLAYER] * RANDOM_OPPONENT_PAIRS + [
-    fast_eval.BLOCKING_PLAYER
-] * BLOCKER_OPPONENT_PAIRS
+_compiled_opponents: dict[int, np.ndarray] = {}
 
 
 def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
     """evaluate() for the network in table row `index` against the networks in
     `opponent_rows` (and the fixed opponents), computed by fast_eval.
     """
+    import fast_eval  # imported when first needed: loading Numba takes a moment
+
     assert _table is not None
     genomes = _table[[index] + opponent_rows]  # row 0 is the network being scored
-    opponents = np.array(list(range(1, len(opponent_rows) + 1)) + _FIXED_OPPONENTS, dtype=np.int64)
+    opponents = _compiled_opponents.get(len(opponent_rows))
+    if opponents is None:
+        fixed = [fast_eval.RANDOM_PLAYER] * RANDOM_OPPONENT_PAIRS + [fast_eval.BLOCKING_PLAYER] * BLOCKER_OPPONENT_PAIRS
+        opponents = np.array(list(range(1, len(opponent_rows) + 1)) + fixed, dtype=np.int64)
+        _compiled_opponents[len(opponent_rows)] = opponents
     return fast_eval.evaluate_genome(
         genomes,
         _HIDDEN_SIZES,
@@ -345,49 +344,216 @@ def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
     )
 
 
+def take(count: int) -> Iterator[int]:
+    """In a worker: the numbers 0 to count - 1 that no other worker has taken yet, one at
+    a time. Workers that finish their items sooner take more of them, so every core
+    stays busy until the end.
+    """
+    assert _next_item is not None
+    # Each worker's first item is the one with its number (the counter starts after
+    # them), so the workers don't all queue for the counter at the start.
+    if _worker_number < count:
+        yield _worker_number
+    lock, counter = _next_item.get_lock(), _next_item.get_obj()
+    while True:
+        with lock:
+            item = counter.value
+            counter.value = item + 1
+        if item >= count:
+            return
+        yield item
+
+
+def score_networks(generation_id: int, champion_count: int, count: int) -> list[tuple[int, float]]:
+    """Worker task: score networks in table rows 0 to count - 1, those this worker
+    takes. Returns (row, fitness) pairs.
+    """
+    return [(row, score_network(generation_id, champion_count, row)) for row in take(count)]
+
+
+def _worker_main(connection: Connection, table_name: str, next_item: "Synchronized[int]", number: int) -> None:
+    """A worker process: runs the functions the main process sends until told to stop."""
+    global _table, _next_item, _worker_number
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # on Ctrl-C the main process stops the workers
+    memory = SharedMemory(name=table_name, track=False)
+    _table = np.ndarray(_table_shape(), dtype=np.float32, buffer=memory.buf)
+    _next_item = next_item
+    _worker_number = number
+    if COMPILED:  # load the compiled code now, so the first generation doesn't wait for it
+        _evaluate_compiled(0, [1])
+    connection.send("ready")
+    while True:
+        try:
+            message = connection.recv()
+        except EOFError:  # the main process has gone
+            message = None
+        if message is None:
+            # Exit now: a normal exit tidies up the whole interpreter (Numba included),
+            # which takes a tenth of a second or more. There is nothing else to save.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+        function, args = message
+        try:
+            reply = (True, function(*args))
+        except Exception:
+            reply = (False, traceback.format_exc())
+        connection.send(reply)
+
+
+class Workers:
+    """Worker processes that share the genome table with this one.
+
+    run() calls a function in every worker at once; the functions share out their work
+    with take(). Each worker has its own pipe, so a generation costs a few small
+    messages, much less than a multiprocessing.Pool task per network.
+    """
+
+    def __init__(self, count: int) -> None:
+        rows, genes = _table_shape()
+        self._memory = SharedMemory(create=True, size=rows * genes * np.dtype(np.float32).itemsize)
+        self.table = np.ndarray((rows, genes), dtype=np.float32, buffer=self._memory.buf)
+        # "spawn" starts clean processes (forking a process that has loaded numpy's
+        # libraries is unreliable on macOS). They're started once and reused every generation.
+        context = multiprocessing.get_context("spawn")
+        self._next_item = context.Value("q", 0, lock=context.Lock())
+        self._connections: list[Connection] = []
+        self._processes: list[BaseProcess] = []
+        self._starting: list[Connection] = []  # workers that haven't said they're ready
+        self._running = False  # whether start() has been called without finish()
+        try:
+            for number in range(count):
+                mine, theirs = context.Pipe()
+                process = context.Process(
+                    target=_worker_main, args=(theirs, self._memory.name, self._next_item, number), daemon=True
+                )
+                process.start()
+                theirs.close()
+                self._connections.append(mine)
+                self._processes.append(process)
+        except BaseException:
+            self.close()
+            raise
+        self._starting = list(self._connections)
+
+    def ready(self) -> bool:
+        """Whether every worker has started (which takes a few tenths of a second)."""
+        for process in self._processes:
+            if process.exitcode is not None:
+                raise RuntimeError("a worker process stopped unexpectedly")
+        for connection in list(self._starting):
+            if connection.poll():
+                self._receive(connection)  # "ready"
+                self._starting.remove(connection)
+        return not self._starting
+
+    @staticmethod
+    def _receive(connection: Connection) -> Any:
+        try:
+            return connection.recv()
+        except EOFError:
+            raise RuntimeError("a worker process stopped unexpectedly") from None
+
+    def run[T](self, function: Callable[..., T], *args: object) -> list[T]:
+        """function(*args) in every worker; their results, in worker order."""
+        self.start(function, *args)
+        return self.finish()
+
+    def start(self, function: Callable[..., object], *args: object) -> None:
+        """run() in two steps: this starts function(*args) in every worker, and finish()
+        waits for their results.
+        """
+        if self._running:
+            raise RuntimeError("the workers are still running something")
+        while not self.ready():
+            wait([*self._starting, *(process.sentinel for process in self._processes)])
+        with self._next_item.get_lock():
+            self._next_item.get_obj().value = len(self._processes)  # see take()
+        message = pickle.dumps((function, args))
+        for connection in self._connections:
+            connection.send_bytes(message)
+        self._running = True
+
+    def finish(self) -> list[Any]:
+        """The results of the function start() started, in worker order."""
+        self._running = False
+        results = []
+        pending: dict[Any, int] = {connection: i for i, connection in enumerate(self._connections)}
+        sentinels = [process.sentinel for process in self._processes]
+        failure = None
+        while pending:
+            for ready in wait([*pending, *sentinels]):
+                worker = pending.pop(ready, None)
+                if worker is None:
+                    raise RuntimeError("a worker process stopped unexpectedly")
+                ok, value = self._receive(self._connections[worker])
+                if ok:
+                    results.append((worker, value))
+                elif failure is None:
+                    failure = value
+        if failure is not None:
+            raise RuntimeError(f"a worker process failed:\n{failure}")
+        return [value for _, value in sorted(results, key=lambda result: result[0])]
+
+    def close(self) -> None:
+        for connection in self._connections:
+            try:
+                connection.send(None)
+            except OSError:
+                pass
+        for process in self._processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        for connection in self._connections:
+            connection.close()
+        self.table = np.empty((0, 0), dtype=np.float32)  # release the buffer before closing it
+        self._memory.close()
+        self._memory.unlink()
+
+
 @contextmanager
-def worker_pool() -> Iterator[Pool | None]:
+def worker_pool() -> Iterator[Workers | None]:
     """WORKERS processes for evaluate_population, sharing the genome table with this one.
 
     Yields None (score in this process) when WORKERS is 1.
     """
-    global _table, _shared_memory, _next_row, _pool_size
+    global _table
     if WORKERS == 1:
         yield None
         return
-    rows, genes = _table_shape()
-    shared = SharedMemory(create=True, size=rows * genes * np.dtype(np.float32).itemsize)
+    workers = Workers(WORKERS)
     try:
-        _shared_memory = shared
-        _table = np.ndarray((rows, genes), dtype=np.float32, buffer=shared.buf)
-        # "spawn" starts clean processes (forking a process that has loaded numpy's
-        # libraries is unreliable on macOS). They're started once and reused every generation.
-        context = multiprocessing.get_context("spawn")
-        _next_row = context.Value("l", 0)
-        _pool_size = WORKERS
-        with context.Pool(WORKERS, initializer=_attach_table, initargs=(shared.name, _next_row)) as pool:
-            yield pool
+        _table = workers.table
+        yield workers
     finally:
-        _table = None  # release the buffer before closing it
-        _shared_memory = None
-        _next_row = None
-        shared.close()
-        shared.unlink()
+        _table = None
+        workers.close()
 
 
-def _writable_table(pool: Pool | None) -> np.ndarray:
+def _writable_table(pool: Workers | None) -> np.ndarray:
     """The genome table: shared with `pool`'s workers, or private when there are none."""
     global _table
-    if pool is not None and _shared_memory is None:
-        raise ValueError("a pool for scoring must come from worker_pool()")
+    if pool is not None:
+        return pool.table
     if _table is None:  # no shared table (no workers): use a private one
         _table = np.zeros(_table_shape(), dtype=np.float32)
     return _table
 
 
-def score_genomes(genomes: np.ndarray, champions: list[np.ndarray], pool: Pool | None = None) -> np.ndarray:
+def score_genomes(genomes: np.ndarray, champions: list[np.ndarray], pool: Workers | None = None) -> np.ndarray:
     """The fitness of each row of `genomes` (one genome per row), splitting the work
     across `pool` if given.
+    """
+    return start_scoring(genomes, champions, pool)()
+
+
+def start_scoring(
+    genomes: np.ndarray, champions: list[np.ndarray], pool: Workers | None = None
+) -> Callable[[], np.ndarray]:
+    """score_genomes in two steps: this starts scoring and returns a function that waits
+    for the fitness. With workers, this process is free in between.
     """
     global _generation_id
     table = _writable_table(pool)
@@ -395,21 +561,24 @@ def score_genomes(genomes: np.ndarray, champions: list[np.ndarray], pool: Pool |
     if champions:
         table[_CHAMPION_ROWS : _CHAMPION_ROWS + len(champions)] = champions
     _generation_id += 1
-    if pool is None:
-        return np.array([score_network(_generation_id, len(champions), row) for row in range(len(genomes))])
-    assert _next_row is not None
-    with _next_row.get_lock():
-        _next_row.value = 0
-    scores = np.empty(len(genomes))
-    task = (_generation_id, len(champions), len(genomes))
-    for part in pool.starmap(score_networks, [task] * _pool_size, chunksize=1):
-        for row, score in part:
-            scores[row] = score
-    return scores
+    # While the workers start, compiled scoring is quick enough to do here (rather than wait).
+    if pool is None or (COMPILED and not pool.ready()):
+        scores = np.array([score_network(_generation_id, len(champions), row) for row in range(len(genomes))])
+        return lambda: scores
+    pool.start(score_networks, _generation_id, len(champions), len(genomes))
+
+    def finish() -> np.ndarray:
+        scores = np.empty(len(genomes))
+        for part in pool.finish():
+            for row, score in part:
+                scores[row] = score
+        return scores
+
+    return finish
 
 
 def evaluate_population(
-    population: list[Individual], champions: list[np.ndarray], pool: Pool | None = None
+    population: list[Individual], champions: list[np.ndarray], pool: Workers | None = None
 ) -> None:
     """Set every individual's fitness, splitting the work across `pool` if given.
 
@@ -426,7 +595,7 @@ def evaluate_population(
 # whether training is actually producing a better player.
 
 BENCHMARK_OPPONENTS: dict[str, Player] = {"random": random_player, "blocker": blocking_player}
-_BENCHMARK_TASKS_PER_MATCHUP = 8  # with workers, each opponent and side is split into this many tasks
+_BENCHMARK_PARTS = 8  # with workers and without COMPILED, each opponent and side is split into this many parts
 
 
 def win_count(network: Player, opponent: Player, network_first: bool, games: int) -> int:
@@ -443,33 +612,56 @@ def win_rate(network: Player, opponent: Player, network_first: bool) -> float:
     return win_count(network, opponent, network_first, BENCHMARK_GAMES) / BENCHMARK_GAMES
 
 
-def benchmark_wins(opponent: str, network_first: bool, games: int) -> int:
-    """Worker task: wins of the network in the table's benchmark row in `games` games."""
+def benchmark_wins(parts: list[tuple[str, bool, int]]) -> list[tuple[int, int]]:
+    """Worker task: of the benchmark's parts (opponent, network moves first, games),
+    play those this worker takes with the network in the table's benchmark row.
+    Returns (part, wins) pairs.
+    """
     assert _table is not None
     network = network_player(decode(_table[_BENCHMARK_ROW].copy()))
-    return win_count(network, BENCHMARK_OPPONENTS[opponent], network_first, games)
+    wins = []
+    for part in take(len(parts)):
+        name, network_first, games = parts[part]
+        wins.append((part, win_count(network, BENCHMARK_OPPONENTS[name], network_first, games)))
+    return wins
 
 
-def benchmark(genome: list[float] | np.ndarray, pool: Pool | None = None) -> str:
-    """The benchmark line for one network, playing the games across `pool` if given."""
+def _compiled_win_count(genome: np.ndarray, name: str, network_first: bool, games: int) -> int:
+    """win_count by fast_eval."""
+    import fast_eval
+
+    code = {"random": fast_eval.RANDOM_PLAYER, "blocker": fast_eval.BLOCKING_PLAYER}[name]
+    return fast_eval.win_count(genome, _HIDDEN_SIZES, code, network_first, games, random.getrandbits(63))
+
+
+def benchmark(genome: list[float] | np.ndarray, pool: Workers | None = None) -> str:
+    """The benchmark line for one network (BENCHMARK_GAMES per opponent and side).
+
+    With COMPILED, fast_eval plays the games here (it takes a couple of milliseconds);
+    otherwise they're shared across `pool` if given.
+    """
     matchups = [(name, first) for name in BENCHMARK_OPPONENTS for first in (True, False)]
-    if pool is None:
+    if COMPILED:
+        genes = np.asarray(genome, dtype=np.float32)
+        wins = [_compiled_win_count(genes, name, first, BENCHMARK_GAMES) for name, first in matchups]
+    elif pool is None:
         network = network_player(decode(genome))
         wins = [win_count(network, BENCHMARK_OPPONENTS[name], first, BENCHMARK_GAMES) for name, first in matchups]
     else:
-        _writable_table(pool)[_BENCHMARK_ROW] = genome
-        split = _BENCHMARK_TASKS_PER_MATCHUP
-        sizes = [BENCHMARK_GAMES // split + (part < BENCHMARK_GAMES % split) for part in range(split)]
-        tasks = [(name, first, size) for name, first in matchups for size in sizes if size]
-        counts = pool.starmap(benchmark_wins, tasks, chunksize=1)
-        per_matchup = len(counts) // len(matchups)
-        wins = [sum(counts[i : i + per_matchup]) for i in range(0, len(counts), per_matchup)]
+        pool.table[_BENCHMARK_ROW] = genome
+        sizes = [BENCHMARK_GAMES // _BENCHMARK_PARTS + (i < BENCHMARK_GAMES % _BENCHMARK_PARTS) for i in range(_BENCHMARK_PARTS)]
+        parts = [(name, first, size) for name, first in matchups for size in sizes if size]
+        part_wins = [0] * len(parts)
+        for results in pool.run(benchmark_wins, parts):
+            for part, count in results:
+                part_wins[part] = count
+        wins = [sum(count for (name, first, _), count in zip(parts, part_wins) if (name, first) == m) for m in matchups]
     rates = iter(count / BENCHMARK_GAMES for count in wins)
     results = [f"vs {name}: {next(rates):4.0%} first, {next(rates):4.0%} second" for name in BENCHMARK_OPPONENTS]
     return "  Best network wins  " + "  |  ".join(results)
 
 
-def print_benchmark(population: list[Individual], pool: Pool | None = None) -> None:
+def print_benchmark(population: list[Individual], pool: Workers | None = None) -> None:
     print(benchmark(best_of(population), pool))
 
 
@@ -490,48 +682,52 @@ def select_best(fitness: np.ndarray, count: int) -> np.ndarray:
     return np.argsort(-fitness, kind="stable")[:count]
 
 
-def select_tournament(fitness: np.ndarray, count: int, size: int) -> np.ndarray:
-    """Rows of `count` tournament winners, like tools.selTournament: each tournament
-    draws `size` genomes with replacement and picks the fittest (ties: first drawn).
+class Variation(NamedTuple):
+    """next_generation's random choices. None of them depend on fitness, so they can be
+    drawn while the generation before is being scored.
     """
-    aspirants = _rng.integers(0, len(fitness), (count, size))
-    return aspirants[np.arange(count), np.argmax(fitness[aspirants], axis=1)]
+
+    aspirants: np.ndarray  # each tournament's genomes (rows), drawn with replacement
+    crossed: np.ndarray  # the offspring pairs (0-1, 2-3, ...) that cross over, by pair number
+    swapped: np.ndarray  # for each crossed pair, the genes it swaps
+    mutants: np.ndarray  # the offspring that mutate
+    noise: np.ndarray  # for each mutant, what's added to each gene (mostly 0)
 
 
-def crossover_two_point(genomes: np.ndarray, probability: float) -> None:
-    """Pair rows 0-1, 2-3, ... and with `probability` swap a segment between the two,
-    in place, like tools.cxTwoPoint.
-    """
-    pairs = np.flatnonzero(_rng.random(len(genomes) // 2) < probability)
-    size = genomes.shape[1]
-    point1 = _rng.integers(1, size + 1, len(pairs))  # random.randint(1, size)
-    point2 = _rng.integers(1, size, len(pairs))  # random.randint(1, size - 1)
+def draw_variation() -> Variation:
+    """Like DEAP's selTournament, cxTwoPoint and mutGaussian, for POPULATION_SIZE - ELITE_COUNT offspring."""
+    offspring = POPULATION_SIZE - ELITE_COUNT
+    aspirants = _rng.integers(0, POPULATION_SIZE, (offspring, TOURNAMENT_SIZE))
+
+    crossed = np.flatnonzero(_rng.random(offspring // 2) < CROSSOVER_PROBABILITY)
+    point1 = _rng.integers(1, NUM_PARAMS + 1, len(crossed))  # random.randint(1, size)
+    point2 = _rng.integers(1, NUM_PARAMS, len(crossed))  # random.randint(1, size - 1)
     point2 += point2 >= point1  # so the points differ
     start, stop = np.minimum(point1, point2), np.maximum(point1, point2)
-    columns = np.arange(size)
-    swap = (columns >= start[:, None]) & (columns < stop[:, None])
-    first, second = genomes[2 * pairs], genomes[2 * pairs + 1]
-    genomes[2 * pairs] = np.where(swap, second, first)
-    genomes[2 * pairs + 1] = np.where(swap, first, second)
+    genes = np.arange(NUM_PARAMS)
+    swapped = (genes >= start[:, None]) & (genes < stop[:, None])
+
+    mutants = np.flatnonzero(_rng.random(offspring) < MUTATION_PROBABILITY)
+    changed = _rng.random((len(mutants), NUM_PARAMS)) < MUTATION_GENE_PROBABILITY
+    noise = np.zeros(changed.shape)
+    noise[changed] = _rng.normal(0.0, MUTATION_SIGMA, int(changed.sum()))
+    return Variation(aspirants, crossed, swapped, mutants, noise)
 
 
-def mutate(genomes: np.ndarray, probability: float) -> None:
-    """With `probability`, mutate each row in place: add Gaussian noise
-    (MUTATION_SIGMA) to each gene with probability MUTATION_GENE_PROBABILITY, like tools.mutGaussian.
-    """
-    mutants = np.flatnonzero(_rng.random(len(genomes)) < probability)
-    rows = genomes[mutants]
-    changed = _rng.random(rows.shape) < MUTATION_GENE_PROBABILITY
-    rows[changed] += _rng.normal(0.0, MUTATION_SIGMA, int(changed.sum()))
-    genomes[mutants] = rows
-
-
-def next_generation(genomes: np.ndarray, fitness: np.ndarray) -> np.ndarray:
+def next_generation(genomes: np.ndarray, fitness: np.ndarray, variation: Variation | None = None) -> np.ndarray:
     """The elites unchanged, then tournament winners with crossover and mutation applied."""
+    if variation is None:
+        variation = draw_variation()
     elites = genomes[select_best(fitness, ELITE_COUNT)]
-    offspring = genomes[select_tournament(fitness, POPULATION_SIZE - ELITE_COUNT, TOURNAMENT_SIZE)]
-    crossover_two_point(offspring, CROSSOVER_PROBABILITY)
-    mutate(offspring, MUTATION_PROBABILITY)
+    # Each tournament's winner is its fittest aspirant (ties: the first drawn).
+    aspirants = variation.aspirants
+    offspring = genomes[aspirants[np.arange(len(aspirants)), np.argmax(fitness[aspirants], axis=1)]]
+    first, second = 2 * variation.crossed, 2 * variation.crossed + 1
+    offspring[first], offspring[second] = (
+        np.where(variation.swapped, offspring[second], offspring[first]),
+        np.where(variation.swapped, offspring[first], offspring[second]),
+    )
+    offspring[variation.mutants] += variation.noise
     return np.concatenate([elites, offspring])
 
 
@@ -550,10 +746,11 @@ def main() -> None:
         evolve(pool)
 
 
-def evolve(pool: Pool | None) -> None:
+def evolve(pool: Workers | None) -> None:
     genomes = random_genomes(POPULATION_SIZE)
     champions: list[np.ndarray] = []  # each generation's best genome, most recent last
     fitness = score_genomes(genomes, champions, pool)
+    variation = draw_variation()
     print("Generation 0 (random networks)")
     print(benchmark(genomes[np.argmax(fitness)], pool))
 
@@ -562,8 +759,10 @@ def evolve(pool: Pool | None) -> None:
         del champions[:-CHAMPIONS_KEPT]
 
         # Opponents change every generation, so everyone (elites included) is re-scored.
-        genomes = next_generation(genomes, fitness)
-        fitness = score_genomes(genomes, champions, pool)
+        genomes = next_generation(genomes, fitness, variation)
+        scores = start_scoring(genomes, champions, pool)
+        variation = draw_variation()  # for the next generation, while the workers score this one
+        fitness = scores()
 
         print(f"Generation {generation}/{GENERATIONS}  best {fitness.max():.3f}  mean {fitness.mean():.3f}")
         if generation % BENCHMARK_EVERY == 0:
