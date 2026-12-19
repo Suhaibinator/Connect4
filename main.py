@@ -133,16 +133,9 @@ def genotype_to_phenotype(vector: list[float]) -> Module:
     return net
 
 
-# How each cell (EMPTY, PLAYER1, PLAYER2) looks to the player about to move.
-_VIEWS = {
-    PLAYER1: np.array([0, 1, -1], dtype=np.float32),
-    PLAYER2: np.array([0, -1, 1], dtype=np.float32),
-}
-
-
 def encode(game: Game) -> np.ndarray:
     """The network's input: the board seen by the player to move (+1 mine, -1 theirs, 0 empty)."""
-    return _VIEWS[game.current_player][game.board.ravel()]
+    return game.perspective(game.current_player)
 
 
 def column_scores(params: Params, board: np.ndarray) -> np.ndarray:
@@ -191,12 +184,12 @@ def random_player(game: Game) -> int:
 def blocking_player(game: Game) -> int:
     """Win if possible, otherwise block the opponent's winning move, otherwise play randomly."""
     me = game.current_player
-    opponent = PLAYER2 if me == PLAYER1 else PLAYER1
-    for player in (me, opponent):
-        columns = game.winning_moves(player)
-        if columns:
-            return columns[0]
-    return random.choice(game.valid_moves())
+    column = game.first_winning_move(me)
+    if column is None:
+        column = game.first_winning_move(PLAYER2 if me == PLAYER1 else PLAYER1)
+        if column is None:
+            return random.choice(game.valid_moves())
+    return column
 
 
 # ---- Games and fitness -----------------------------------------------------------
