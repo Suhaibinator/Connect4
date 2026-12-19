@@ -1,4 +1,8 @@
-"""Play Connect 4 against a friend in a pygame window.
+"""Play Connect 4 in a pygame window, against a friend or a trained network.
+
+    uv run play.py                 two players on one computer
+    uv run play.py --ai            you (yellow, first) against the best network in population.pkl
+    uv run play.py --ai-first      the network plays yellow and moves first
 
 Controls:
     Mouse          hover a column and click to drop a chip
@@ -8,7 +12,9 @@ Controls:
     Esc / Q        quit
 """
 
+import argparse
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pygame
@@ -50,6 +56,7 @@ GRAVITY = 6000  # px/s²
 BOUNCE = 0.25
 MIN_BOUNCE_SPEED = 600  # px/s
 FLASH_SECONDS = 1.2
+AI_DELAY = 0.6  # seconds the AI "thinks" (its chip moves to its column first)
 
 FONTS = "avenirnext,helveticaneue,helvetica,arial"
 
@@ -94,6 +101,22 @@ def build_board_surface() -> pygame.Surface:
     return pygame.transform.smoothscale(big, (w, h + SHADOW)).convert_alpha()
 
 
+AI = Callable[[Game], int]  # picks a column for the player to move
+
+
+def load_ai(population_path: str) -> AI:
+    """The best network from a training run, as a player that only picks columns with room."""
+    import main as training  # imports PyTorch and DEAP, so only when an AI is wanted
+
+    params = training.load_best(population_path)
+
+    def choose(game: Game) -> int:
+        scores = training.column_scores(params, game.vectorize_board())
+        return max(game.valid_moves(), key=lambda column: scores[column])
+
+    return choose
+
+
 @dataclass
 class FallingPiece:
     player: int
@@ -104,7 +127,14 @@ class FallingPiece:
 
 
 class App:
-    def __init__(self) -> None:
+    def __init__(self, ai: AI | None = None, ai_player: int = PLAYER2) -> None:
+        self.ai = ai
+        self.ai_player = ai_player
+        if ai:
+            human = PLAYER1 if ai_player == PLAYER2 else PLAYER2
+            self.names = {human: "You", ai_player: "AI"}
+        else:
+            self.names = dict(PLAYER_NAMES)
         pygame.init()
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
         pygame.display.set_caption("Connect 4")
@@ -125,10 +155,16 @@ class App:
         self.falling: FallingPiece | None = None
         self.flash_text = ""
         self.flash_until = 0.0
+        self.ai_column: int | None = None
+        self.ai_moves_at = 0.0
 
     @property
     def accepting_moves(self) -> bool:
         return not self.game.is_over and self.falling is None
+
+    @property
+    def ai_turn(self) -> bool:
+        return self.ai is not None and self.game.current_player == self.ai_player
 
     @property
     def showing_result(self) -> bool:
@@ -142,7 +178,7 @@ class App:
             return False
         if event.type == pygame.MOUSEMOTION:
             column = column_at(event.pos[0])
-            if column is not None:
+            if column is not None and not self.ai_turn:
                 self.hover_column = column
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             column = column_at(event.pos[0])
@@ -156,6 +192,8 @@ class App:
                 return False
             if key == pygame.K_r:
                 self.new_game()
+            elif self.ai_turn and not self.game.is_over:
+                pass  # the AI is choosing; ignore moves until it's done
             elif key in (pygame.K_LEFT, pygame.K_a):
                 self.hover_column = max(0, self.hover_column - 1)
             elif key in (pygame.K_RIGHT, pygame.K_d):
@@ -170,13 +208,14 @@ class App:
                 self.drop(self.hover_column)
         return True
 
-    def drop(self, column: int) -> None:
-        if not self.accepting_moves:
+    def drop(self, column: int, by_ai: bool = False) -> None:
+        if not self.accepting_moves or (self.ai_turn and not by_ai):
             return
         player = self.game.current_player
         if self.game.play(column) == MoveResult.INVALID_MOVE:
             self.flash("That column is full")
             return
+        assert self.game.last_move is not None  # set by the move just played
         row, _ = self.game.last_move
         self.falling = FallingPiece(player, row, column, y=HEADER / 2)
 
@@ -190,6 +229,15 @@ class App:
         self.time += dt
         target_x = cell_center(0, self.hover_column)[0]
         self.preview_x += (target_x - self.preview_x) * min(1.0, dt * 18)
+
+        if self.ai is not None and self.accepting_moves and self.ai_turn:
+            if self.ai_column is None:
+                self.ai_column = self.ai(self.game)
+                self.ai_moves_at = self.time + AI_DELAY
+                self.hover_column = self.ai_column
+            elif self.time >= self.ai_moves_at:
+                column, self.ai_column = self.ai_column, None
+                self.drop(column, by_ai=True)
 
         piece = self.falling
         if piece is None:
@@ -258,14 +306,16 @@ class App:
                 text, color = "It's a draw!", TEXT
             else:
                 winner = PLAYER1 if self.game.result == MoveResult.PLAYER1_WON else PLAYER2
-                text, color = f"{PLAYER_NAMES[winner]} wins!", PIECE_COLORS[winner][0]
+                name = self.names[winner]
+                text = "You win!" if name == "You" else f"{name} wins!"
+                color = PIECE_COLORS[winner][0]
             self.blit_text(self.title_font, text, color, center=(WIDTH // 2, HEADER // 2))
 
     def draw_footer(self) -> None:
         for player, side in ((PLAYER1, -1), (PLAYER2, 1)):
             icon_x = WIDTH // 2 + side * (WIDTH // 2 - MARGIN - 10)
             draw_piece(self.screen, icon_x, FOOTER_Y, player, radius=10)
-            label = f"{PLAYER_NAMES[player]}  {self.scores[player]}"
+            label = f"{self.names[player]}  {self.scores[player]}"
             anchor = "midleft" if side < 0 else "midright"
             self.blit_text(self.font, label, TEXT, **{anchor: (icon_x - side * 20, FOOTER_Y)})
 
@@ -273,7 +323,9 @@ class App:
             text, color = self.flash_text, MUTED
         elif not self.game.is_over:
             player = self.game.current_player
-            text, color = f"{PLAYER_NAMES[player]}'s turn", PIECE_COLORS[player][0]
+            name = self.names[player]
+            text = "Your turn" if name == "You" else f"{name}'s turn"
+            color = PIECE_COLORS[player][0]
         elif self.showing_result:
             text, color = "Click to play again", MUTED
         else:
@@ -298,8 +350,25 @@ class App:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Play Connect 4.")
+    parser.add_argument("--ai", action="store_true", help="play against the best network from a training run")
+    parser.add_argument("--ai-first", action="store_true", help="the AI plays yellow and moves first (implies --ai)")
+    parser.add_argument(
+        "--population",
+        default="population.pkl",
+        help="population saved by main.py (default: %(default)s)",
+    )
+    args = parser.parse_args()
+
+    ai = None
+    if args.ai or args.ai_first:
+        try:
+            ai = load_ai(args.population)
+        except FileNotFoundError:
+            parser.error(f"{args.population} not found; train first with `uv run main.py`")
+
     try:
-        App().run()
+        App(ai, ai_player=PLAYER1 if args.ai_first else PLAYER2).run()
     finally:
         pygame.quit()
 

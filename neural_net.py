@@ -25,13 +25,13 @@ class YourNetwork(nn.Module):
     def num_params(self):
         return self._total_weights
 
-    def forward(self, obs: np.array) -> int:
-        obs = torch.from_numpy(obs).float()
-        hidden_t1 = self.hidden_linear1(obs)
+    def forward(self, obs: np.ndarray) -> int:
+        obs_t = torch.from_numpy(obs).float()
+        hidden_t1 = self.hidden_linear1(obs_t)
         activated_t1 = torch.tanh(hidden_t1)
         hidden_t2 = self.hidden_linear2(activated_t1)
         activated_t2 = torch.tanh(hidden_t2)
         output_t = self.output_linear(activated_t2)
         output_softmax = torch.nn.functional.softmax(output_t, dim=0)
         output_class = torch.argmax(output_softmax, dim=0)
-        return output_class.item()
+        return int(output_class.item())
