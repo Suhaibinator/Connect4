@@ -10,7 +10,7 @@ This project uses [uv](https://docs.astral.sh/uv/). With uv installed:
 uv sync
 ```
 
-This creates a `.venv` with Python 3.14 and the dependencies (numpy, PyTorch, DEAP, and [pygame-ce](https://pyga.me), the maintained fork of pygame, imported as `pygame`).
+This creates a `.venv` with Python 3.14 and the dependencies (numpy, Numba, PyTorch, DEAP, and [pygame-ce](https://pyga.me), the maintained fork of pygame, imported as `pygame`).
 
 ## Play
 
@@ -46,7 +46,7 @@ uv run play.py --ai-first    # the AI plays yellow and moves first
 uv run main.py
 ```
 
-This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel by worker processes, one per performance core on Apple silicon and one per core elsewhere (set `WORKERS` to change that); while they start, the first generations are scored in the main process. A full run takes a few seconds on a 16-core Mac. The settings are constants at the top of `main.py`. Networks are scored by `fast_eval.py`, a copy of `evaluate()` compiled with [Numba](https://numba.pydata.org/) that is about 30 times faster; there is no build step (the first run compiles it in about a second and caches the result in `__pycache__`). Set `COMPILED = False` to use the pure-Python `evaluate()` instead. A change to the rules, the network or the fitness must be made in both.
+This evolves a population of 100 neural networks for 1000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel by worker processes, one per performance core on Apple silicon and one per core elsewhere (set `WORKERS` to change that); while they start, the first generations are scored in the main process. A full run takes about 2 seconds on a 16-core Mac. The settings are constants at the top of `main.py`. Networks are scored by `fast_eval.py`, a copy of `evaluate()` compiled with [Numba](https://numba.pydata.org/) that is about 30 times faster; there is no build step (the first run compiles it in about a second and caches the result in `__pycache__`). Set `COMPILED = False` to use the pure-Python `evaluate()` instead. A change to the rules, the network or the fitness must be made in both.
 
 - **Genome:** each individual is a flat list of floats, the weights of a small network (`neural_net.py`: 42 inputs → 10 → 5 → 7 outputs, `LAYER_SIZES` in `main.py`). During training the network runs in numpy or Numba, which is much faster than PyTorch for a network this small, so training doesn't load PyTorch at all. `genotype_to_phenotype()` turns a genome back into a PyTorch network. During training the population is a numpy matrix, one genome per row, and the genetic operators below work on all of it at once.
 - **Input:** the board as seen by the player to move: +1 for its own chips, −1 for the opponent's, 0 for empty. So the same network can play either side.
@@ -80,6 +80,7 @@ A move into a full column counts as a loss.
 | `play.py` | The pygame window. |
 | `neural_net.py` | The network the training evolves (PyTorch definition). |
 | `main.py` | The genetic algorithm. |
+| `fast_eval.py` | A compiled (Numba) copy of the rules, network and fitness, used to score networks during training. |
 
 ## Using the rules in code
 

@@ -43,11 +43,14 @@ def _cell_bit(column: int, height: int) -> int:
 
 
 @njit(cache=True)
-def _network_move(genome: np.ndarray, sizes: np.ndarray, first_layer: np.ndarray, heights: np.ndarray) -> int:
+def _network_move(
+    genome: np.ndarray, sizes: np.ndarray, first_layer: np.ndarray, heights: np.ndarray, h1: np.ndarray, h2: np.ndarray
+) -> int:
     """main.network_move: the highest-scoring column that has room (first one on ties).
 
     first_layer: W1 x for the network's input x = encode(game), kept up to date by
-    _update_first_layer as chips are played.
+    _update_first_layer as chips are played. h1, h2: scratch space for the hidden layers
+    (allocated once by the caller, not on every move).
     """
     hidden1, hidden2 = sizes[0], sizes[1]
     # tanh(W1 x + b1), tanh(W2 h + b2), W3 h + b3, with the genome laid out as main.decode reads it.
@@ -56,10 +59,8 @@ def _network_move(genome: np.ndarray, sizes: np.ndarray, first_layer: np.ndarray
     b2 = w2 + hidden2 * hidden1
     w3 = b2 + hidden2
     b3 = w3 + COLUMNS * hidden2
-    h1 = np.empty(hidden1, dtype=np.float32)
     for i in range(hidden1):
         h1[i] = np.tanh(first_layer[i] + genome[b1 + i])
-    h2 = np.empty(hidden2, dtype=np.float32)
     for i in range(hidden2):
         total = np.float32(0.0)
         row_start = w2 + i * hidden1
@@ -129,11 +130,14 @@ def _play_match(
     bits: np.ndarray,
     heights: np.ndarray,
     first_layers: np.ndarray,
+    h1: np.ndarray,
+    h2: np.ndarray,
 ) -> tuple[int, int]:
     """main.play_match: one game between the players with codes `first` (moves first) and `second`.
 
     Returns the winner (1, 2, or 0 for a draw) and the number of moves played.
-    A move into a full column loses the game. first_layers: scratch space, a row per player.
+    A move into a full column loses the game. first_layers: scratch space, a row per player;
+    h1, h2: scratch space for _network_move.
     """
     bits[1] = 0
     bits[2] = 0
@@ -143,7 +147,7 @@ def _play_match(
         mover = 1 + moves % 2
         player = first if mover == 1 else second
         if player >= 0:
-            column = _network_move(genomes[player], sizes, first_layers[mover], heights)
+            column = _network_move(genomes[player], sizes, first_layers[mover], heights, h1, h2)
         elif player == RANDOM_PLAYER:
             column = _random_move(heights)
         else:
@@ -194,11 +198,13 @@ def evaluate_genome(
     bits = np.zeros(3, dtype=np.int64)
     heights = np.zeros(COLUMNS, dtype=np.int64)
     first_layers = np.empty((3, sizes[0]), dtype=np.float32)
+    h1 = np.empty(sizes[0], dtype=np.float32)
+    h2 = np.empty(sizes[1], dtype=np.float32)
     points = 0.0
     for opponent in opponents:
-        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers)
+        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2)
         points += _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
-        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers)
+        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2)
         points += _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
     return points / (2 * len(opponents))
 
@@ -213,12 +219,14 @@ def win_count(genome: np.ndarray, sizes: np.ndarray, opponent: int, network_firs
     bits = np.zeros(3, dtype=np.int64)
     heights = np.zeros(COLUMNS, dtype=np.int64)
     first_layers = np.empty((3, sizes[0]), dtype=np.float32)
+    h1 = np.empty(sizes[0], dtype=np.float32)
+    h2 = np.empty(sizes[1], dtype=np.float32)
     wins = 0
     for _ in range(games):
         if network_first:
-            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers)
+            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2)
             wins += winner == 1
         else:
-            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers)
+            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2)
             wins += winner == 2
     return wins
