@@ -37,8 +37,8 @@ MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
 TOURNAMENT_SIZE = 3
 
 # Fitness: each network plays every opponent below once from each side.
-BLOCKER_OPPONENT_PAIRS = 20  # pairs of games against blocking_player
-CHAMPION_OPPONENTS = 20  # networks from the hall of fame, the same ones for the whole generation
+BLOCKER_OPPONENT_PAIRS = 40  # pairs of games against blocking_player
+CHAMPION_OPPONENTS = 40  # networks from the hall of fame, the same ones for the whole generation
 
 # Hall of fame: past generations' best networks, which CHAMPION_OPPONENTS are drawn from.
 HALL_OF_FAME_EVERY = 10  # add the generation's best network every this many generations
@@ -99,7 +99,7 @@ WINDOW_CELLS = WINDOW_SIZE * WINDOW_SIZE
 # the 20 possible mixes, so whatever it learns about a mix counts in every direction.
 # And the same for the cell above the landing cell, once the chip is in (what the move
 # opens up). Lines of four are only the win rule: what each mix is worth is evolved.
-LINE_INPUTS = False
+LINE_INPUTS = True
 MIXES = [(m, t, p) for m in range(4) for t in range(4 - m) for p in range(4 - m - t)]  # = fast_eval.MIXES
 LINE_DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))  # (rows up, columns right)
 LAYER_SIZES = (2 * WINDOW_CELLS + 2 * len(MIXES) * LINE_INPUTS, *HIDDEN_SIZES, 1)
