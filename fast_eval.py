@@ -405,11 +405,17 @@ def _play_match(
 
 @njit(cache=True)
 def _game_points(
-    winner: int, me: int, moves: int, win_points: float, draw_points: float, loss_survival_points: float
+    winner: int,
+    me: int,
+    moves: int,
+    win_points: float,
+    win_speed_points: float,
+    draw_points: float,
+    loss_survival_points: float,
 ) -> float:
     """main.game_points."""
     if winner == me:
-        return win_points
+        return win_points - win_speed_points * moves / CELLS
     if winner == 0:
         return draw_points
     return loss_survival_points * moves / CELLS
@@ -422,6 +428,7 @@ def evaluate_genome(
     opponents: np.ndarray,
     seed: int,
     win_points: float,
+    win_speed_points: float,
     draw_points: float,
     loss_survival_points: float,
     temperature: float,
@@ -443,9 +450,9 @@ def evaluate_genome(
     for i in range(len(opponents)):
         opponent = opponents[i]
         winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, h1, counts, 0, no_stats, temperature)
-        points += _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
+        points += _game_points(winner, 1, moves, win_points, win_speed_points, draw_points, loss_survival_points)
         winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, h1, counts, 0, no_stats, temperature)
-        points += _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
+        points += _game_points(winner, 2, moves, win_points, win_speed_points, draw_points, loss_survival_points)
     return points / (2 * len(opponents))
 
 

@@ -54,6 +54,7 @@ TRAINING_TEMPERATURE = 1.0
 
 # Points per game; fitness is the average.
 WIN_POINTS = 1.0
+WIN_SPEED_POINTS = 0.25  # a win loses up to this, in proportion to how long the game lasted
 DRAW_POINTS = 0.5
 LOSS_SURVIVAL_POINTS = 0.25  # a loss earns up to this, in proportion to how long the game lasted
 
@@ -319,7 +320,7 @@ def play_match(first: Player, second: Player) -> tuple[int, int]:
 
 def game_points(winner: int, me: int, num_moves: int) -> float:
     if winner == me:
-        return WIN_POINTS
+        return WIN_POINTS - WIN_SPEED_POINTS * num_moves / (ROWS * COLUMNS)
     if winner == 0:
         return DRAW_POINTS
     return LOSS_SURVIVAL_POINTS * num_moves / (ROWS * COLUMNS)
@@ -407,6 +408,7 @@ def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
         opponents,
         random.getrandbits(63),
         WIN_POINTS,
+        WIN_SPEED_POINTS,
         DRAW_POINTS,
         LOSS_SURVIVAL_POINTS,
         TRAINING_TEMPERATURE,
