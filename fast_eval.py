@@ -29,11 +29,19 @@ BLOCKING_PLAYER = -2
 # randomly. Only used to measure networks (main.benchmark), never to train them.
 LOOKAHEAD_PLAYER = -10
 
-# The network kinds (sizes[2]); see main.NETWORK.
-MLP = 0
-WINDOW = 1
+# The network's inputs (main.encode): for each column, the 7 x 7 window around the
+# cell a chip dropped there would land in, then its off-board flags, then (if sizes[2]
+# is LINE_INPUTS) the line counts: see _count_lines.
 WINDOW_SIZE = 7  # the window is WINDOW_SIZE x WINDOW_SIZE cells, centred on the landing cell
 WINDOW_CELLS = WINDOW_SIZE * WINDOW_SIZE
+LINE_DIRECTIONS = np.array([(0, 1), (1, 0), (1, 1), (1, -1)], dtype=np.int64)  # (rows up, columns right)
+# The mixes of a line's 3 other cells: (mine, theirs, empty and playable now), with the
+# rest empty and not yet playable. MIX_INDEX[mine, theirs, playable] numbers them.
+MIXES = [(m, t, p) for m in range(4) for t in range(4 - m) for p in range(4 - m - t)]
+MIX_INDEX = np.full((4, 4, 4), -1, dtype=np.int64)
+for _i, (_m, _t, _p) in enumerate(MIXES):
+    MIX_INDEX[_m, _t, _p] = _i
+LINE_INPUTS = 2 * len(MIXES)  # mixes through the landing cell, then through the cell above it
 
 
 @njit(cache=True, inline="always")
@@ -52,17 +60,51 @@ def _cell_bit(column: int, height: int) -> int:
 
 
 @njit(cache=True)
-def _window_move(
-    genome: np.ndarray, sizes: np.ndarray, bits: np.ndarray, mover: int, heights: np.ndarray, h1: np.ndarray, scores: np.ndarray
-) -> int:
-    """main.network_move for a "window" network: the same small network scores each
-    column from the 7 x 7 cells around where a chip dropped there would land (inputs
-    +1 mine, -1 theirs, 0 empty, then a 1 for each window cell off the board).
-    Returns the highest-scoring column that has room (first one on ties), and puts every
-    column's score in `scores` (-inf for full columns).
+def _count_lines(mine: int, theirs: int, heights: np.ndarray, row: int, column: int, counts: np.ndarray, start: int) -> None:
+    """Add 1 to counts[start + mix] for each line of four cells through the cell `row` up
+    in `column`, by the mix of its other 3 cells (MIX_INDEX). See main.line_counts.
     """
-    hidden1, hidden2 = sizes[0], sizes[1]
-    inputs = 2 * WINDOW_CELLS
+    for d in range(4):
+        dr, dc = LINE_DIRECTIONS[d, 0], LINE_DIRECTIONS[d, 1]
+        for first in range(-3, 1):
+            r0, c0 = row + first * dr, column + first * dc
+            r3, c3 = r0 + 3 * dr, c0 + 3 * dc
+            if r0 < 0 or r0 >= ROWS or r3 < 0 or r3 >= ROWS or c0 < 0 or c0 >= COLUMNS or c3 < 0 or c3 >= COLUMNS:
+                continue
+            m = t = p = 0
+            for j in range(first, first + 4):
+                if j == 0:
+                    continue
+                r, c = row + j * dr, column + j * dc
+                bit = _cell_bit(c, r)
+                if mine & bit:
+                    m += 1
+                elif theirs & bit:
+                    t += 1
+                elif heights[c] == r:
+                    p += 1
+            counts[start + MIX_INDEX[m, t, p]] += 1
+
+
+@njit(cache=True)
+def _network_move(
+    genome: np.ndarray,
+    sizes: np.ndarray,
+    bits: np.ndarray,
+    mover: int,
+    heights: np.ndarray,
+    h1: np.ndarray,
+    counts: np.ndarray,
+    scores: np.ndarray,
+) -> int:
+    """main.network_move: the same small network scores each column from main.encode's
+    inputs for it. Returns the highest-scoring column that has room (first one on ties),
+    and puts every column's score in `scores` (-inf for full columns). h1, counts:
+    scratch space (allocated once by the caller, not on every move).
+    """
+    hidden1, hidden2, line_inputs = sizes[0], sizes[1], sizes[2]
+    inputs = 2 * WINDOW_CELLS + line_inputs
+    # tanh(W1 x + b1), tanh(W2 h + b2), W3 h + b3, with the genome laid out as main.decode reads it.
     b1 = hidden1 * inputs
     w2 = b1 + hidden1
     b2 = w2 + hidden2 * hidden1
@@ -97,6 +139,18 @@ def _window_move(
                         continue
                 for i in range(hidden1):
                     h1[i] += sign * genome[i * inputs + k]
+        if line_inputs:
+            counts[:] = 0
+            _count_lines(mine, theirs, heights, height, column, counts, 0)
+            if height + 1 < ROWS:  # the cell above, once this chip is in
+                heights[column] += 1
+                _count_lines(mine | _cell_bit(column, height), theirs, heights, height + 1, column, counts, LINE_INPUTS // 2)
+                heights[column] -= 1
+            for f in range(LINE_INPUTS):
+                if counts[f]:
+                    k = 2 * WINDOW_CELLS + f
+                    for i in range(hidden1):
+                        h1[i] += np.float32(counts[f]) * genome[i * inputs + k]
         for i in range(hidden1):
             h1[i] = np.tanh(h1[i])
         score = genome[b3]
@@ -110,68 +164,6 @@ def _window_move(
         if best_column < 0 or score > best_score:
             best_column, best_score = column, score
     return best_column
-
-
-@njit(cache=True)
-def _network_move(
-    genome: np.ndarray,
-    sizes: np.ndarray,
-    first_layer: np.ndarray,
-    heights: np.ndarray,
-    h1: np.ndarray,
-    h2: np.ndarray,
-    scores: np.ndarray,
-) -> int:
-    """main.network_move for an "mlp" network: the highest-scoring column that has room
-    (first one on ties). Puts every column's score in `scores` (-inf for full columns).
-
-    first_layer: W1 x for the network's input x = encode(game), kept up to date by
-    _update_first_layer as chips are played. h1, h2: scratch space for the hidden layers
-    (allocated once by the caller, not on every move).
-    """
-    hidden1, hidden2 = sizes[0], sizes[1]
-    # tanh(W1 x + b1), tanh(W2 h + b2), W3 h + b3, with the genome laid out as main.decode reads it.
-    b1 = hidden1 * CELLS
-    w2 = b1 + hidden1
-    b2 = w2 + hidden2 * hidden1
-    w3 = b2 + hidden2
-    b3 = w3 + COLUMNS * hidden2
-    for i in range(hidden1):
-        h1[i] = np.tanh(first_layer[i] + genome[b1 + i])
-    for i in range(hidden2):
-        total = np.float32(0.0)
-        row_start = w2 + i * hidden1
-        for j in range(hidden1):
-            total += genome[row_start + j] * h1[j]
-        h2[i] = np.tanh(total + genome[b2 + i])
-    best_column = -1
-    best_score = np.float32(0.0)
-    for column in range(COLUMNS):
-        scores[column] = -np.inf
-        if heights[column] == ROWS:
-            continue
-        total = np.float32(0.0)
-        row_start = w3 + column * hidden2
-        for j in range(hidden2):
-            total += genome[row_start + j] * h2[j]
-        score = total + genome[b3 + column]
-        scores[column] = score
-        if best_column < 0 or score > best_score:
-            best_column, best_score = column, score
-    return best_column
-
-
-@njit(cache=True)
-def _update_first_layer(
-    genome: np.ndarray, hidden1: int, first_layer: np.ndarray, column: int, height: int, sign: float
-) -> None:
-    """Add the network's first-layer weights for a new chip (sign +1 its own, -1 the opponent's).
-
-    encode() puts the cell `height` up in `column` at input row * COLUMNS + column.
-    """
-    cell = (ROWS - 1 - height) * COLUMNS + column
-    for i in range(hidden1):
-        first_layer[i] += np.float32(sign) * genome[i * CELLS + cell]
 
 
 @njit(cache=True)
@@ -368,9 +360,8 @@ def _play_match(
     second: int,
     bits: np.ndarray,
     heights: np.ndarray,
-    first_layers: np.ndarray,
     h1: np.ndarray,
-    h2: np.ndarray,
+    counts: np.ndarray,
     track: int,
     stats: np.ndarray,
     temperature: float,
@@ -378,25 +369,20 @@ def _play_match(
     """main.play_match: one game between the players with codes `first` (moves first) and `second`.
 
     Returns the winner (1, 2, or 0 for a draw) and the number of moves played.
-    A move into a full column loses the game. first_layers: scratch space, a row per player;
-    h1, h2: scratch space for _network_move. If `track` is 1 or 2, that player's tactics
-    are counted into `stats` (see _note_tactics and _note_forks). If `temperature` is
-    above 0, networks draw their moves with _sample_column instead of taking the top score.
+    A move into a full column loses the game. h1, counts: scratch space for
+    _network_move. If `track` is 1 or 2, that player's tactics are counted into `stats`
+    (see _note_tactics and _note_forks). If `temperature` is above 0, networks draw their
+    moves with _sample_column instead of taking the top score.
     """
-    window = sizes[2] == WINDOW
     scores = np.empty(COLUMNS, dtype=np.float32)
     bits[1] = 0
     bits[2] = 0
     heights[:] = 0
-    first_layers[:] = 0
     for moves in range(CELLS):
         mover = 1 + moves % 2
         player = first if mover == 1 else second
         if player >= 0:
-            if window:
-                column = _window_move(genomes[player], sizes, bits, mover, heights, h1, scores)
-            else:
-                column = _network_move(genomes[player], sizes, first_layers[mover], heights, h1, h2, scores)
+            column = _network_move(genomes[player], sizes, bits, mover, heights, h1, counts, scores)
             if temperature > 0:
                 column = _sample_column(scores, temperature)
         elif player == RANDOM_PLAYER:
@@ -411,10 +397,6 @@ def _play_match(
         if column < 0 or column >= COLUMNS or heights[column] == ROWS:
             return 3 - mover, moves
         bits[mover] |= _cell_bit(column, heights[column])
-        if first >= 0 and not window:
-            _update_first_layer(genomes[first], sizes[0], first_layers[1], column, heights[column], 1 if mover == 1 else -1)
-        if second >= 0 and not window:
-            _update_first_layer(genomes[second], sizes[0], first_layers[2], column, heights[column], 1 if mover == 2 else -1)
         heights[column] += 1
         if _has_four(bits[mover]):
             return mover, moves + 1
@@ -434,41 +416,6 @@ def _game_points(
 
 
 @njit(cache=True)
-def opponent_points(
-    genomes: np.ndarray,
-    sizes: np.ndarray,
-    opponents: np.ndarray,
-    seed: int,
-    win_points: float,
-    draw_points: float,
-    loss_survival_points: float,
-    temperature: float,
-) -> np.ndarray:
-    """main.opponent_points for the network genomes[0]: for each opponent, the points
-    from two games against it, one moving first and one moving second.
-
-    genomes: float32 table of genomes, one per row. sizes: the two hidden layer sizes and the network kind.
-    opponents: a player code per opponent: k (>= 1) for the network genomes[k],
-    RANDOM_PLAYER or BLOCKING_PLAYER. seed: seeds the random choices. temperature: see _play_match.
-    """
-    np.random.seed(seed)
-    bits = np.zeros(3, dtype=np.int64)
-    heights = np.zeros(COLUMNS, dtype=np.int64)
-    first_layers = np.empty((3, sizes[0]), dtype=np.float32)
-    h1 = np.empty(sizes[0], dtype=np.float32)
-    h2 = np.empty(sizes[1], dtype=np.float32)
-    no_stats = np.zeros(4, dtype=np.int64)
-    points = np.zeros(len(opponents))
-    for i in range(len(opponents)):
-        opponent = opponents[i]
-        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 0, no_stats, temperature)
-        first = _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
-        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 0, no_stats, temperature)
-        points[i] = first + _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
-    return points
-
-
-@njit(cache=True)
 def evaluate_genome(
     genomes: np.ndarray,
     sizes: np.ndarray,
@@ -477,10 +424,29 @@ def evaluate_genome(
     win_points: float,
     draw_points: float,
     loss_survival_points: float,
+    temperature: float,
 ) -> float:
-    """main.evaluate for the network genomes[0]: average points per game (see opponent_points)."""
-    points = opponent_points(genomes, sizes, opponents, seed, win_points, draw_points, loss_survival_points, 0.0)
-    return points.sum() / (2 * len(opponents))
+    """main.evaluate for the network genomes[0]: average points per game, playing each
+    opponent once moving first and once moving second.
+
+    genomes: float32 table of genomes, one per row. sizes: main._NETWORK_SIZES.
+    opponents: a player code per opponent: k (>= 1) for the network genomes[k], or
+    BLOCKING_PLAYER. seed: seeds the random choices. temperature: see _play_match.
+    """
+    np.random.seed(seed)
+    bits = np.zeros(3, dtype=np.int64)
+    heights = np.zeros(COLUMNS, dtype=np.int64)
+    h1 = np.empty(sizes[0], dtype=np.float32)
+    counts = np.zeros(LINE_INPUTS, dtype=np.int64)
+    no_stats = np.zeros(6, dtype=np.int64)
+    points = 0.0
+    for i in range(len(opponents)):
+        opponent = opponents[i]
+        winner, moves = _play_match(genomes, sizes, 0, opponent, bits, heights, h1, counts, 0, no_stats, temperature)
+        points += _game_points(winner, 1, moves, win_points, draw_points, loss_survival_points)
+        winner, moves = _play_match(genomes, sizes, opponent, 0, bits, heights, h1, counts, 0, no_stats, temperature)
+        points += _game_points(winner, 2, moves, win_points, draw_points, loss_survival_points)
+    return points / (2 * len(opponents))
 
 
 @njit(cache=True)
@@ -495,15 +461,14 @@ def win_count(
     genomes = genome.reshape(1, -1)
     bits = np.zeros(3, dtype=np.int64)
     heights = np.zeros(COLUMNS, dtype=np.int64)
-    first_layers = np.empty((3, sizes[0]), dtype=np.float32)
     h1 = np.empty(sizes[0], dtype=np.float32)
-    h2 = np.empty(sizes[1], dtype=np.float32)
+    counts = np.zeros(LINE_INPUTS, dtype=np.int64)
     wins = 0
     for _ in range(games):
         if network_first:
-            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, first_layers, h1, h2, 1, stats, 0.0)
+            winner, _moves = _play_match(genomes, sizes, 0, opponent, bits, heights, h1, counts, 1, stats, 0.0)
             wins += winner == 1
         else:
-            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, first_layers, h1, h2, 2, stats, 0.0)
+            winner, _moves = _play_match(genomes, sizes, opponent, 0, bits, heights, h1, counts, 2, stats, 0.0)
             wins += winner == 2
     return wins
