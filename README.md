@@ -10,7 +10,7 @@ This project uses [uv](https://docs.astral.sh/uv/). With uv installed:
 uv sync
 ```
 
-This creates a `.venv` with Python 3.14 and the dependencies (numpy, Numba, PyTorch, DEAP, and [pygame-ce](https://pyga.me), the maintained fork of pygame, imported as `pygame`).
+This creates a `.venv` with Python 3.14 and the dependencies (numpy, Numba, PyTorch, DEAP, and [pygame-ce](https://pyga.me), the maintained fork of pygame, imported as `pygame`). Training needs only numpy, Numba and DEAP; PyTorch and pygame-ce are in the `play` dependency group, which `uv sync` installs by default and the cluster image leaves out.
 
 ## Play
 
@@ -46,7 +46,7 @@ uv run play.py --ai-first    # the AI plays yellow and moves first
 uv run main.py
 ```
 
-This evolves a population of 300 neural networks for 10,000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel by worker processes, one per performance core on Apple silicon and one per core elsewhere (set `WORKERS` to change that); while they start, the first generations are scored in the main process. A full run takes about an hour on a 16-core Mac. The settings are constants at the top of `main.py`. Networks are scored by `fast_eval.py`, a copy of `evaluate()` compiled with [Numba](https://numba.pydata.org/) that is about 30 times faster; there is no build step (the first run compiles it in about a second and caches the result in `__pycache__`). Set `COMPILED = False` to use the pure-Python `evaluate()` instead. A change to the rules, the network or the fitness must be made in both.
+This evolves a population of 300 neural networks for 10,000 generations with [DEAP](https://github.com/DEAP/deap). It prints the best and mean fitness each generation, then saves the final population to `population.pkl` (only at the end, so stopping early saves nothing). Networks are scored in parallel by worker processes, one per performance core on Apple silicon and one per core elsewhere (set `WORKERS` to change that); while they start, the first generations are scored in the main process. A full run takes about an hour on a 16-core Mac. The settings are constants at the top of `main.py`. Each one read with `setting()` can also be set without editing the file, by an environment variable holding a Python literal: `CONNECT4_GENERATIONS=2000 CONNECT4_HIDDEN_SIZES="(32, 16)" uv run main.py`. Misspelled names are refused. A population trained with different `HIDDEN_SIZES` or `LINE_INPUTS` needs the same variables set to play it. Networks are scored by `fast_eval.py`, a copy of `evaluate()` compiled with [Numba](https://numba.pydata.org/) that is about 30 times faster; there is no build step (the first run compiles it in about a second and caches the result in `__pycache__`). Set `COMPILED = False` to use the pure-Python `evaluate()` instead. A change to the rules, the network or the fitness must be made in both.
 
 Nothing in the setup tells the networks how to play: no strategy, no tactics, no openings. They only see the board and get points for results, so whatever they do well is found by evolution.
 
@@ -80,6 +80,19 @@ It also reports, from its games against look4, how often the network took a win 
 
 A move into a full column counts as a loss.
 
+### On the cluster
+
+Runs can also train on the Kubernetes cluster, each as a Job in the `connect4-training` namespace (set up in the infrastructure repository, `clusters/production/applications/connect4-training`). Pushing a change to the training files builds the image `ghcr.io/suhaibinator/connect4-training` (`Dockerfile`, `.github/workflows/training-image.yml`), tagged with the commit. Then, from a checkout of that commit with cluster access:
+
+```sh
+cluster/submit mixed-1 --node worker1 LOOKAHEAD_OPPONENT_PAIRS=20   # SETTING=VALUE as above
+kubectl -n connect4-training get jobs                                # all runs
+kubectl -n connect4-training logs -f job/train-mixed-1               # follow one
+cluster/fetch mixed-1                                                # -> runs/mixed-1/
+```
+
+A run's output (`population.pkl` and `train.log`) is copied to the shared results volume when it ends, and `cluster/fetch` copies it to `runs/NAME/` here (`cluster/fetch --list` lists what is there). Each run is pinned to Beast or Worker1 and limited to 28 CPUs by default (`--cpus`), the same number of worker processes. It requests only 2 CPUs, so it uses idle CPU without blocking the CI runners that share those nodes, and runs more slowly while they are busy. Finished Jobs are deleted after a week; their results stay on the volume.
+
 ## Files
 
 | File | Contents |
@@ -89,6 +102,7 @@ A move into a full column counts as a loss.
 | `neural_net.py` | The network the training evolves (PyTorch definition). |
 | `main.py` | The genetic algorithm. |
 | `fast_eval.py` | A compiled (Numba) copy of the rules, network and fitness, used to score networks during training. |
+| `Dockerfile`, `cluster/` | The training image, and scripts to run training on the cluster and fetch the results. |
 
 ## Using the rules in code
 

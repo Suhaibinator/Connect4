@@ -2,14 +2,22 @@
 name = "connect4"
 version = "0.1.0"
 requires-python = ">=3.14"
+# What training (main.py) needs. The cluster image installs only these.
 dependencies = [
     "deap>=1.4.4",
     "numba>=0.68.1",
     "numpy>=2.5.5",
+]
+
+[dependency-groups]
+# The game window (play.py) and the PyTorch network it plays with.
+play = [
     "pygame-ce>=2.5.8",
     "torch>=2.16.0",
 ]
 
 [tool.uv]
+# uv sync installs the play group too; the image uses --no-default-groups.
+default-groups = ["play"]
 # sympy 1.14 (pulled in by torch) caps mpmath below 1.4; allow the latest release.
 override-dependencies = ["mpmath>=1.4.1"]

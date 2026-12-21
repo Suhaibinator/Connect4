@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!game.py
+!fast_eval.py
+!main.py
+!cluster/train.sh

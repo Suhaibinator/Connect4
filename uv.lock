@@ -72,6 +72,10 @@ dependencies = [
     { name = "deap" },
     { name = "numba" },
     { name = "numpy" },
+]
+
+[package.dev-dependencies]
+play = [
     { name = "pygame-ce" },
     { name = "torch" },
 ]
@@ -81,6 +85,10 @@ requires-dist = [
     { name = "deap", specifier = ">=1.4.4" },
     { name = "numba", specifier = ">=0.68.1" },
     { name = "numpy", specifier = ">=2.5.5" },
+]
+
+[package.metadata.requires-dev]
+play = [
     { name = "pygame-ce", specifier = ">=2.5.8" },
     { name = "torch", specifier = ">=2.16.0" },
 ]

@@ -1,5 +1,6 @@
 """Evolve neural networks that play Connect 4, using a genetic algorithm (DEAP)."""
 
+import ast
 import ctypes
 import multiprocessing
 import os
@@ -26,25 +27,40 @@ if TYPE_CHECKING:
 
     from torch.nn import Module
 
+# Every setting below in CAPITALS that is read with setting() can be overridden, without
+# editing this file, by an environment variable CONNECT4_<NAME> holding a Python literal:
+# CONNECT4_GENERATIONS=2000 or CONNECT4_HIDDEN_SIZES="(32, 16)". Cluster jobs use these.
+_SETTINGS: dict[str, object] = {}  # name -> value, for every setting read
+
+
+def setting[T](name: str, default: T) -> T:
+    text = os.environ.get(f"CONNECT4_{name}")
+    value: T = default if text is None else ast.literal_eval(text)
+    if type(value) is not type(default) and not (type(default) is float and type(value) is int):
+        raise SystemExit(f"CONNECT4_{name}={text!r}: expected a value like {default!r}")
+    _SETTINGS[name] = value
+    return value
+
+
 # Evolution
-POPULATION_SIZE = 300
-GENERATIONS = 10000
-ELITE_COUNT = 5  # best networks copied into the next generation unchanged
-CROSSOVER_PROBABILITY = 0.5
-MUTATION_PROBABILITY = 1.0  # chance each offspring is mutated
-MUTATION_SIGMA = 0.2  # standard deviation of the Gaussian noise added to a gene
-MUTATION_GENE_PROBABILITY = 0.1  # chance each gene of a mutant is changed
-TOURNAMENT_SIZE = 3
+POPULATION_SIZE = setting("POPULATION_SIZE", 300)
+GENERATIONS = setting("GENERATIONS", 10000)
+ELITE_COUNT = setting("ELITE_COUNT", 5)  # best networks copied into the next generation unchanged
+CROSSOVER_PROBABILITY = setting("CROSSOVER_PROBABILITY", 0.5)
+MUTATION_PROBABILITY = setting("MUTATION_PROBABILITY", 1.0)  # chance each offspring is mutated
+MUTATION_SIGMA = setting("MUTATION_SIGMA", 0.2)  # standard deviation of the Gaussian noise added to a gene
+MUTATION_GENE_PROBABILITY = setting("MUTATION_GENE_PROBABILITY", 0.1)  # chance each gene of a mutant is changed
+TOURNAMENT_SIZE = setting("TOURNAMENT_SIZE", 3)
 
 # Fitness: each network plays every opponent below once from each side.
-BLOCKER_OPPONENT_PAIRS = 40  # pairs of games against blocking_player
-LOOKAHEAD_OPPONENT_PAIRS = 0  # pairs of games against lookahead_player(LOOKAHEAD_DEPTH)
-LOOKAHEAD_DEPTH = 3  # it sees forced wins and losses LOOKAHEAD_DEPTH + 1 moves ahead
-CHAMPION_OPPONENTS = 40  # networks from the hall of fame, the same ones for the whole generation
+BLOCKER_OPPONENT_PAIRS = setting("BLOCKER_OPPONENT_PAIRS", 40)  # pairs of games against blocking_player
+LOOKAHEAD_OPPONENT_PAIRS = setting("LOOKAHEAD_OPPONENT_PAIRS", 0)  # pairs of games against lookahead_player(LOOKAHEAD_DEPTH)
+LOOKAHEAD_DEPTH = setting("LOOKAHEAD_DEPTH", 3)  # it sees forced wins and losses LOOKAHEAD_DEPTH + 1 moves ahead
+CHAMPION_OPPONENTS = setting("CHAMPION_OPPONENTS", 40)  # networks from the hall of fame, the same ones for the whole generation
 
 # Hall of fame: past generations' best networks, which CHAMPION_OPPONENTS are drawn from.
-HALL_OF_FAME_EVERY = 10  # add the generation's best network every this many generations
-HALL_OF_FAME_SIZE = 1000  # once full, each new network replaces a random one
+HALL_OF_FAME_EVERY = setting("HALL_OF_FAME_EVERY", 10)  # add the generation's best network every this many generations
+HALL_OF_FAME_SIZE = setting("HALL_OF_FAME_SIZE", 1000)  # once full, each new network replaces a random one
 
 # In training games, a network plays a column drawn with probability proportional to
 # exp(score / TRAINING_TEMPERATURE), instead of always its top-scoring column. Without
@@ -52,13 +68,13 @@ HALL_OF_FAME_SIZE = 1000  # once full, each new network replaces a random one
 # memorising lines rather than by reading the board. The network's own scores set the
 # odds, so evolution can make it as decisive as it likes. 0 = always the top column.
 # Benchmarks and play.py always use the top column.
-TRAINING_TEMPERATURE = 1.0
+TRAINING_TEMPERATURE = setting("TRAINING_TEMPERATURE", 1.0)
 
 # Points per game; fitness is the average.
-WIN_POINTS = 1.0
-WIN_SPEED_POINTS = 0.25  # a win loses up to this, in proportion to how long the game lasted
-DRAW_POINTS = 0.5
-LOSS_SURVIVAL_POINTS = 0.25  # a loss earns up to this, in proportion to how long the game lasted
+WIN_POINTS = setting("WIN_POINTS", 1.0)
+WIN_SPEED_POINTS = setting("WIN_SPEED_POINTS", 0.25)  # a win loses up to this, in proportion to how long the game lasted
+DRAW_POINTS = setting("DRAW_POINTS", 0.5)
+LOSS_SURVIVAL_POINTS = setting("LOSS_SURVIVAL_POINTS", 0.25)  # a loss earns up to this, in proportion to how long the game lasted
 
 # Speed
 # Score networks with fast_eval (compiled with Numba, many times faster) instead of
@@ -82,18 +98,18 @@ def performance_cores() -> int:
 
 # Processes that score networks in parallel; 1 = no extra processes. Uncompiled games
 # are slow enough that the efficiency cores help too.
-WORKERS = performance_cores() if COMPILED else os.cpu_count() or 1
+WORKERS = setting("WORKERS", performance_cores() if COMPILED else os.cpu_count() or 1)
 
 # Benchmark
-BENCHMARK_EVERY = 25  # generations
-BENCHMARK_GAMES = 200  # per opponent, per side
+BENCHMARK_EVERY = setting("BENCHMARK_EVERY", 25)  # generations
+BENCHMARK_GAMES = setting("BENCHMARK_GAMES", 200)  # per opponent, per side
 
 # The network (neural_net.YourNetwork with LAYER_SIZES): one small network scores each
 # column from the 7 x 7 cells centred on the cell a chip dropped there would land in
 # (+1 mine, -1 theirs, 0 empty, and a 1 for each window cell off the board), and the
 # highest-scoring column that has room is played. The same weights score every column,
 # so a pattern it learns, like three in a row with a gap, counts wherever it appears.
-HIDDEN_SIZES = (16, 8)
+HIDDEN_SIZES = setting("HIDDEN_SIZES", (16, 8))
 WINDOW_SIZE = 7  # must match fast_eval.WINDOW_SIZE
 WINDOW_CELLS = WINDOW_SIZE * WINDOW_SIZE
 # Line inputs: the network also sees, for each line of four cells through the landing
@@ -102,7 +118,7 @@ WINDOW_CELLS = WINDOW_SIZE * WINDOW_SIZE
 # the 20 possible mixes, so whatever it learns about a mix counts in every direction.
 # And the same for the cell above the landing cell, once the chip is in (what the move
 # opens up). Lines of four are only the win rule: what each mix is worth is evolved.
-LINE_INPUTS = True
+LINE_INPUTS = setting("LINE_INPUTS", True)
 MIXES = [(m, t, p) for m in range(4) for t in range(4 - m) for p in range(4 - m - t)]  # = fast_eval.MIXES
 LINE_DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))  # (rows up, columns right)
 LAYER_SIZES = (2 * WINDOW_CELLS + 2 * len(MIXES) * LINE_INPUTS, *HIDDEN_SIZES, 1)
@@ -861,6 +877,11 @@ def to_population(genomes: np.ndarray, fitness: np.ndarray) -> list[Individual]:
 
 
 def main() -> None:
+    names = {name.removeprefix("CONNECT4_") for name in os.environ if name.startswith("CONNECT4_")}
+    if unknown := names - _SETTINGS.keys():
+        raise SystemExit(f"No such setting: {', '.join(sorted(unknown))}")
+    for name in sorted(names):
+        print(f"Setting {name} = {_SETTINGS[name]!r}")
     with worker_pool() as pool:
         evolve(pool)
 

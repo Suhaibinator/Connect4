@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Copy finished runs from the cluster's results volume to runs/NAME here.
+
+    cluster/fetch NAME [NAME ...]   copy those runs (train.log and population.pkl)
+    cluster/fetch --list            list the runs on the volume
+
+A short-lived pod mounts the volume for the copy and is deleted afterwards.
+To play against a run: cp runs/NAME/population.pkl . && uv run play.py
+"""
+
+import argparse
+import json
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+NAMESPACE = "connect4-training"
+IMAGE = "ghcr.io/suhaibinator/connect4-training:latest"  # any build: only sleep and tar are used
+
+
+def kubectl(*args: str, input: str | None = None) -> str:
+    return subprocess.run(["kubectl", "-n", NAMESPACE, *args], input=input, text=True, check=True,
+                          stdout=subprocess.PIPE).stdout
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("names", nargs="*")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+    if not args.names and not args.list:
+        parser.error("name a run, or pass --list")
+
+    pod = f"fetch-{secrets.token_hex(3)}"
+    spec = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": {"app.kubernetes.io/name": "connect4-fetch"}},
+        "spec": {
+            "restartPolicy": "Never",
+            "activeDeadlineSeconds": 1800,  # deleted below; this is in case that never happens
+            "automountServiceAccountToken": False,
+            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["beast", "worker1"]}]}
+            ]}}},
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000,
+                                "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "fetch",
+                "image": IMAGE,
+                "command": ["sleep", "1800"],
+                "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "1", "memory": "256Mi"}},
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}},
+                "volumeMounts": [{"name": "results", "mountPath": "/results", "readOnly": True}],
+            }],
+            "volumes": [{"name": "results", "persistentVolumeClaim": {"claimName": "results", "readOnly": True}}],
+        },
+    }
+    kubectl("create", "-f", "-", input=json.dumps(spec))
+    try:
+        kubectl("wait", "--for=condition=Ready", f"pod/{pod}", "--timeout=5m")
+        if args.list:
+            print(kubectl("exec", pod, "--", "ls", "-l", "/results"), end="")
+        for name in args.names:
+            target = Path("runs") / name
+            target.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["kubectl", "-n", NAMESPACE, "cp", f"{pod}:/results/{name}", str(target)], check=True)
+            print(f"{name} -> {target}: {', '.join(sorted(p.name for p in target.iterdir()))}")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"Failed: {' '.join(exc.cmd)}")
+    finally:
+        kubectl("delete", "pod", pod, "--wait=false")
+
+
+if __name__ == "__main__":
+    main()
