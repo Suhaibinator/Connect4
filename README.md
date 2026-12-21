@@ -57,6 +57,7 @@ Nothing in the setup tells the networks how to play: no strategy, no tactics, no
 - **Fitness:** the average points per game: for a win, 1 minus up to 0.25 in proportion to how long the game lasted (so a win at move 42 scores 0.75, and passing up a win to win later costs points); 0.5 for a draw; and for a loss up to 0.25, also in proportion to how long the game lasted. Each network plays both sides against each of:
   - the **blocker** described below, `BLOCKER_OPPONENT_PAIRS` (40) times;
   - `CHAMPION_OPPONENTS` (40) networks from a hall of fame: every `HALL_OF_FAME_EVERY` (10) generations, the generation's best network joins it, and once it holds `HALL_OF_FAME_SIZE` (1,000) networks, each new one replaces a random one. The same champions are drawn for the whole generation.
+  - optionally, `LOOKAHEAD_OPPONENT_PAIRS` (0) games against a look-ahead player (see below) that sees `LOOKAHEAD_DEPTH` + 1 moves ahead. Off by default, so look2 and look4 stay independent yardsticks.
 
   The blocker on its own teaches the basics but not how to beat other strategies; the hall of fame keeps the networks from forgetting how to beat earlier ones. Every network is re-scored each generation, because the games differ. With 20 of each instead of 40, the noise in fitness hides small defensive gains: networks trained that way lose most head-to-head games against those trained with 40.
 - **Evolution:** the 5 best networks are copied into the next generation unchanged (elitism). The rest are picked by tournament selection (size 3), then two-point crossover (50%) and Gaussian mutation are applied (every offspring is mutated, each gene with 10% probability).
@@ -69,7 +70,7 @@ Fitness comes from a few dozen games against opponents that change every generat
 
 - **random:** picks a random column with room.
 - **blocker:** takes a winning move if it has one, otherwise blocks its opponent's winning move, otherwise plays randomly.
-- **look2, look4:** see forced wins and losses 2 or 4 moves ahead, otherwise play randomly. These only measure, they're never used in training (and need `COMPILED`).
+- **look2, look4:** see forced wins and losses 2 or 4 moves ahead, otherwise play randomly. By default they only measure, and aren't used in training.
 
 It also reports, from its games against look4, how often the network took a win it had, how often it blocked the opponent's only winning move when it had no win itself, and how often it avoided a move that let the opponent set up two winning threats at once (when it had a choice). That's measured, never rewarded. For example, after 10,000 generations:
 

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 from deap import base, creator
 
-from game import COLUMNS, PLAYER1, PLAYER2, ROWS, Game, MoveResult
+from game import _COLUMN_BITS, COLUMNS, PLAYER1, PLAYER2, ROWS, Game, MoveResult, _has_four
 
 if TYPE_CHECKING:
     from multiprocessing.sharedctypes import Synchronized
@@ -38,6 +38,8 @@ TOURNAMENT_SIZE = 3
 
 # Fitness: each network plays every opponent below once from each side.
 BLOCKER_OPPONENT_PAIRS = 40  # pairs of games against blocking_player
+LOOKAHEAD_OPPONENT_PAIRS = 0  # pairs of games against lookahead_player(LOOKAHEAD_DEPTH)
+LOOKAHEAD_DEPTH = 3  # it sees forced wins and losses LOOKAHEAD_DEPTH + 1 moves ahead
 CHAMPION_OPPONENTS = 40  # networks from the hall of fame, the same ones for the whole generation
 
 # Hall of fame: past generations' best networks, which CHAMPION_OPPONENTS are drawn from.
@@ -295,6 +297,55 @@ def blocking_player(game: Game) -> int:
     return column
 
 
+def _negamax(me: int, them: int, heights: list[int], depth: int) -> int:
+    """> 0 if the player to move (bitboard `me`) can force a win within depth + 1 of its
+    moves (sooner = larger), < 0 if the opponent can, else 0. fast_eval._negamax.
+    """
+    moves = [column for column in range(COLUMNS) if heights[column] < ROWS]
+    for column in moves:
+        if _has_four(me | 1 << column * _COLUMN_BITS + heights[column]):
+            return depth + 1
+    if depth == 0 or not moves:
+        return 0
+    best = -1000
+    for column in moves:
+        cell = 1 << column * _COLUMN_BITS + heights[column]
+        heights[column] += 1
+        best = max(best, -_negamax(them, me | cell, heights, depth - 1))
+        heights[column] -= 1
+    return best
+
+
+def lookahead_player(depth: int) -> Player:
+    """A player that plays the move with the best forced result depth + 1 moves ahead
+    (a win now first), a random one among equals: with depth 0, the blocker without the
+    block. fast_eval._lookahead_move.
+    """
+
+    def player(game: Game) -> int:
+        me = game.current_player
+        mine, theirs = game._bits[me], game._bits[PLAYER2 if me == PLAYER1 else PLAYER1]
+        heights = list(game.column_heights)
+        best, choices = -100000, []
+        for column in game.valid_moves():
+            after = mine | 1 << column * _COLUMN_BITS + heights[column]
+            if _has_four(after):
+                value = 1000
+            elif depth > 0:
+                heights[column] += 1
+                value = -_negamax(theirs, after, heights, depth - 1)
+                heights[column] -= 1
+            else:
+                value = 0
+            if value > best:
+                best, choices = value, [column]
+            elif value == best:
+                choices.append(column)
+        return random.choice(choices)
+
+    return player
+
+
 # ---- Games and fitness -----------------------------------------------------------
 
 
@@ -328,9 +379,13 @@ def game_points(winner: int, me: int, num_moves: int) -> float:
 
 def evaluate(network: Player, network_opponents: list[Player]) -> float:
     """Average points per game, playing each opponent once as each player:
-    `network_opponents`, then BLOCKER_OPPONENT_PAIRS blockers.
+    `network_opponents`, then the blockers and look-ahead players.
     """
-    opponents = network_opponents + [blocking_player] * BLOCKER_OPPONENT_PAIRS
+    opponents = (
+        network_opponents
+        + [blocking_player] * BLOCKER_OPPONENT_PAIRS
+        + [lookahead_player(LOOKAHEAD_DEPTH)] * LOOKAHEAD_OPPONENT_PAIRS
+    )
     points = 0.0
     for opponent in opponents:
         winner, moves = play_match(network, opponent)
@@ -375,7 +430,7 @@ def _network(row: int, generation_id: int) -> Player:
 
 def score_network(generation_id: int, champion_rows: list[int], index: int) -> float:
     """The fitness of the network in table row `index`, against the hall of fame networks
-    in table rows `champion_rows` and the blockers.
+    in table rows `champion_rows`, the blockers and the look-ahead players.
     """
     if COMPILED:
         return _evaluate_compiled(index, champion_rows)
@@ -391,7 +446,7 @@ _compiled_opponents: dict[int, np.ndarray] = {}
 
 def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
     """score_network for the network in table row `index` against the networks in
-    `opponent_rows` (and the blockers), computed by fast_eval.
+    `opponent_rows` (and the fixed opponents), computed by fast_eval.
     """
     import fast_eval  # imported when first needed: loading Numba takes a moment
 
@@ -399,8 +454,9 @@ def _evaluate_compiled(index: int, opponent_rows: list[int]) -> float:
     genomes = _table[[index] + opponent_rows]  # row 0 is the network being scored
     opponents = _compiled_opponents.get(len(opponent_rows))
     if opponents is None:
-        blockers = [fast_eval.BLOCKING_PLAYER] * BLOCKER_OPPONENT_PAIRS
-        opponents = np.array(list(range(1, len(opponent_rows) + 1)) + blockers, dtype=np.int64)
+        fixed = [fast_eval.BLOCKING_PLAYER] * BLOCKER_OPPONENT_PAIRS
+        fixed += [fast_eval.LOOKAHEAD_PLAYER - LOOKAHEAD_DEPTH] * LOOKAHEAD_OPPONENT_PAIRS
+        opponents = np.array(list(range(1, len(opponent_rows) + 1)) + fixed, dtype=np.int64)
         _compiled_opponents[len(opponent_rows)] = opponents
     return fast_eval.evaluate_genome(
         genomes,
@@ -635,8 +691,8 @@ def start_scoring(genomes: np.ndarray, pool: Workers | None, hall_of_fame_count:
     _generation_id += 1
     drawn = random.sample(range(hall_of_fame_count), min(CHAMPION_OPPONENTS, hall_of_fame_count))
     args = (_generation_id, [_CHAMPION_ROWS + row for row in drawn])
-    if not drawn and BLOCKER_OPPONENT_PAIRS == 0:
-        raise ValueError("no opponents to score against: set BLOCKER_OPPONENT_PAIRS")
+    if not drawn and BLOCKER_OPPONENT_PAIRS + LOOKAHEAD_OPPONENT_PAIRS == 0:
+        raise ValueError("no opponents to score against: set BLOCKER_OPPONENT_PAIRS or LOOKAHEAD_OPPONENT_PAIRS")
     fitness = np.empty(len(genomes))
     # While the workers start, compiled scoring is quick enough to do here (rather than wait).
     if pool is None or (COMPILED and not pool.ready()):
@@ -672,13 +728,14 @@ def win_count(network: Player, opponent: Player, network_first: bool, games: int
     return wins
 
 
-# With COMPILED, the benchmark also has two opponents that look ahead (only for
-# measuring, never in training): "look2" sees forced wins and losses 2 moves ahead, and
-# "look4" 4 moves ahead; otherwise they play randomly. And from the network's games
-# against TACTICS_OPPONENT, how often it takes a win it has, blocks the opponent's only
-# winning move when it has no win itself, and stops a fork (when some of its moves would
-# let the opponent make two winning threats at once, and others wouldn't, whether it
-# picks one that doesn't). Again only measured, never rewarded.
+# The benchmark also has two lookahead_player opponents: "look2" sees forced wins and
+# losses 2 moves ahead, and "look4" 4 moves ahead; otherwise they play randomly. (They
+# measure progress best when LOOKAHEAD_OPPONENT_PAIRS is 0, so they're not also trained
+# against.) With COMPILED, it also reports, from the network's games against
+# TACTICS_OPPONENT, how often it takes a win it has, blocks the opponent's only winning
+# move when it has no win itself, and stops a fork (when some of its moves would let the
+# opponent make two winning threats at once, and others wouldn't, whether it picks one
+# that doesn't). Only measured, never rewarded.
 LOOKAHEAD_OPPONENTS = {"look2": 1, "look4": 3}  # name: search depth (moves ahead - 1)
 TACTICS_OPPONENT = "look4"
 
@@ -697,10 +754,10 @@ def _compiled_win_count(genome: np.ndarray, name: str, network_first: bool, game
 def benchmark(genome: list[float] | np.ndarray) -> str:
     """The benchmark line for one network (BENCHMARK_GAMES per opponent and side).
 
-    With COMPILED, fast_eval plays the games, with the look-ahead opponents and tactics
-    counts too; otherwise they're played in Python against the random player and blocker.
+    With COMPILED, fast_eval plays the games and counts the tactics; otherwise they're
+    played in Python.
     """
-    names = list(BENCHMARK_OPPONENTS) + (list(LOOKAHEAD_OPPONENTS) if COMPILED else [])
+    names = list(BENCHMARK_OPPONENTS) + list(LOOKAHEAD_OPPONENTS)
     matchups = [(name, first) for name in names for first in (True, False)]
     tactic_counts = None
     if COMPILED:
@@ -710,7 +767,8 @@ def benchmark(genome: list[float] | np.ndarray) -> str:
         tactic_counts = stats[TACTICS_OPPONENT]
     else:
         network = network_player(decode(genome))
-        wins = [win_count(network, BENCHMARK_OPPONENTS[name], first, BENCHMARK_GAMES) for name, first in matchups]
+        opponents = BENCHMARK_OPPONENTS | {name: lookahead_player(depth) for name, depth in LOOKAHEAD_OPPONENTS.items()}
+        wins = [win_count(network, opponents[name], first, BENCHMARK_GAMES) for name, first in matchups]
     rates = iter(count / BENCHMARK_GAMES for count in wins)
     line = "  Best network wins (first/second)  " + "  ".join(f"{name} {next(rates):.0%}/{next(rates):.0%}" for name in names)
     if tactic_counts is not None:
